@@ -486,6 +486,26 @@ def resolve_key_ref(project, d=None):
     return out
 
 
+def as_flag(value, default=True):
+    """配置里的开关统一按布尔处理。
+
+    JSON 里给的是 true/false；但 projects.json 常被手改，旧脚本也可能写进
+    "false" / "0" / "off" —— 这些必须算关闭，否则 bool("false") 会得到 True。
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
 def normalize_project(p):
     d = defaults()
     p = dict(p or {})
@@ -519,6 +539,9 @@ def normalize_project(p):
     #   health_process 进程匹配关键字（pgrep -f），如 statistic-jar-with-dependencies.jar
     p.setdefault("health_port", 0)
     p.setdefault("health_process", "")
+    # health_enabled = 健康检查总开关：关掉后既不探测（页面不再显示健康徽标），
+    # 发布也不做健康门禁 —— 卡片上「检查已关闭」，可在项目配置里随时打开。
+    p.setdefault("health_enabled", True)
     # health_gate = 发布后健康检查不通过就自动回滚（关掉则只记录不拦）
     p.setdefault("health_gate", True)
     # 部署模式：service = jar/二进制 + systemd（默认）；tomcat = war 交给外部 Tomcat
@@ -592,7 +615,8 @@ def normalize_project(p):
         p["health_port"] = 0
     if p["health_port"] and not (0 < p["health_port"] < 65536):
         p["health_port"] = 0
-    p["health_gate"] = bool(p.get("health_gate", True))
+    p["health_enabled"] = as_flag(p.get("health_enabled"), True)
+    p["health_gate"] = as_flag(p.get("health_gate"), True)
     if p["health_method"] == "http" and p["port"] and not p["health_url"]:
         p["health_url"] = "http://127.0.0.1:%d/health" % int(p["port"])
     if p["health_method"] == "port" and not p["health_port"]:
@@ -2459,6 +2483,9 @@ def runner_rollback(job, project, target=""):
     # 回滚完也探一次：要回滚到的那个版本自己也可能有问题，不探就不知道。
     # 先记账再探——回滚本身确实发生了，不能因为探失败就当没回滚过。
     spec = health_spec(project)
+    if not spec["enabled"]:
+        job.emit("==> 健康检查已关闭，跳过")
+        return
     if not spec["configured"]:
         return
     for host in hosts_of(project):
@@ -2490,6 +2517,9 @@ def runner_service(job, project, act):
                     args=[rr, start_cmd, exec_cwd])
         # 人工 restart 只探健康、不自动换版本：悄悄回滚会让人以为"重启成功了"。
         spec = health_spec(project)
+        if not spec["enabled"]:
+            job.emit("==> 健康检查已关闭，跳过")
+            continue
         if not spec["configured"]:
             job.emit("==> 健康检查：未配置，跳过")
             continue
@@ -2516,6 +2546,7 @@ def runner_service(job, project, act):
 #
 # 所以检查方式做成可选的四种，配置存在项目里（health_method）：
 #   http / cmd / port / process —— 非 web 项目用后三种里的任意一种。
+# 另外有 health_enabled 总开关：关掉的项目一律不探测、不做发布门禁。
 
 HEALTH = {}          # "项目id@主机" -> 最近一次探测结果（只在内存里，不写进 projects.json）
 HEALTH_LOCK = threading.Lock()
@@ -2558,6 +2589,7 @@ def health_spec(project):
     return {
         "method": method,
         "label": HEALTH_METHOD_LABELS[method],
+        "enabled": as_flag(project.get("health_enabled"), True),
         "url": url,
         "cmd": cmd,
         "port": port,
@@ -2565,7 +2597,7 @@ def health_spec(project):
         "target": str(port) if port else "",
         "retries": retries,
         "interval": interval,
-        "gate": bool(project.get("health_gate", True)),
+        "gate": as_flag(project.get("health_gate"), True),
         "configured": configured,
     }
 
@@ -2590,6 +2622,16 @@ def probe_health(project, host=None, attempts=1, fresh=True):
     """
     spec = health_spec(project)
     host = host or (hosts_of(project)[0] if hosts_of(project) else "")
+    if not spec["enabled"]:
+        # 开关关掉就完全不碰目标机：不缓存、不写 HEALTH，避免旧结果被当成现状。
+        return {
+            "ok": False,
+            "state": "disabled",
+            "method": spec["method"],
+            "method_label": spec["label"],
+            "host": host,
+            "detail": "健康检查已关闭（项目配置 → 发布与健康检查）",
+        }
     key = "%s@%s" % (project.get("id"), host)
     now = time.time()
     if not fresh:
@@ -2689,6 +2731,9 @@ def check_health_gate(job, project, host):
     脚本能返回 0，不代表服务真的可用（端口没监听、健康接口 500 都很常见）。
     """
     spec = health_spec(project)
+    if not spec["enabled"]:
+        job.emit("==> 健康检查已关闭，跳过（项目配置 → 发布与健康检查）")
+        return None
     if not spec["configured"]:
         job.emit("==> 健康检查：未配置，跳过（项目配置 → 发布与健康检查）")
         return None
@@ -3657,8 +3702,18 @@ class Handler(BaseHTTPRequestHandler):
     def public_project(self, p):
         q = dict(p)
         q["hosts"] = p.get("hosts") or []
-        # 最近一次健康探测结果（内存里，不写 projects.json），首屏直接可用
-        q["last_health"] = last_health(p.get("id"), q["hosts"])
+        # 最近一次健康探测结果（内存里，不写 projects.json），首屏直接可用。
+        # 开关关掉时不拿历史结果充数，直接告诉页面「已关闭」。
+        if not as_flag(p.get("health_enabled"), True):
+            q["last_health"] = {
+                "ok": False,
+                "state": "disabled",
+                "method": p.get("health_method") or "http",
+                "host": (q["hosts"] or [""])[0],
+                "detail": "健康检查已关闭（项目配置 → 发布与健康检查）",
+            }
+        else:
+            q["last_health"] = last_health(p.get("id"), q["hosts"])
         return q
 
     def build_probe(self):

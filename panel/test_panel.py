@@ -1398,6 +1398,39 @@ class TestHealth(Base):
         m.assert_not_called()
         self.assertEqual(res["state"], "unconfigured")
 
+    # ---- 总开关 ----
+    def test_switch_defaults_on(self):
+        prj = self.p()
+        self.assertTrue(prj["health_enabled"])
+        self.assertTrue(panel.health_spec(prj)["enabled"])
+
+    def test_switch_accepts_string_false(self):
+        """手改 projects.json 写成 "false" 也要算关闭（bool("false") 是 True）。"""
+        prj = self.p(health_enabled="false")
+        self.assertFalse(prj["health_enabled"])
+        self.assertFalse(panel.health_spec(prj)["enabled"])
+
+    def test_probe_skips_remote_when_switched_off(self):
+        prj = self.p(health_method="cmd", health_cmd="true", health_enabled=False)
+        with mock.patch.object(panel, "run_remote_capture") as m:
+            res = panel.probe_health(prj, "h", fresh=True)
+        m.assert_not_called()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["state"], "disabled")
+        self.assertIn("已关闭", res["detail"])
+
+    def test_switch_off_does_not_overwrite_cached_health(self):
+        """关掉开关后，内存里旧的 healthy 不能再被当成现状。"""
+        panel.HEALTH.clear()
+        prj = self.p(health_method="cmd", health_cmd="true")
+        with mock.patch.object(panel, "run_remote_capture",
+                               return_value=(0, "HEALTH_STATE=healthy\n")):
+            panel.probe_health(prj, "h", fresh=True)
+        self.assertEqual(panel.last_health("demo", ["h"])["state"], "healthy")
+        prj["health_enabled"] = False
+        res = panel.probe_health(prj, "h")
+        self.assertEqual(res["state"], "disabled")
+
     # ---- 发布门禁 ----
     def test_gate_skips_when_unconfigured(self):
         job = panel.Job("j1", "demo", "deploy", "发布")
@@ -1438,6 +1471,18 @@ class TestHealth(Base):
         rollback.assert_not_called()
         self.assertTrue(any("门禁已关闭" in l for l in job.lines), job.lines)
 
+    def test_gate_skips_when_switched_off(self):
+        """总开关关掉：连探测都不做，更不该回滚。"""
+        job = panel.Job("j1", "demo", "deploy", "发布")
+        prj = self.p(health_method="cmd", health_cmd="false", health_enabled=False)
+        with mock.patch.object(panel, "probe_health") as probe, \
+                mock.patch.object(panel, "rollback_host") as rollback:
+            res = panel.check_health_gate(job, prj, "h")
+        self.assertIsNone(res)
+        probe.assert_not_called()
+        rollback.assert_not_called()
+        self.assertTrue(any("已关闭" in l for l in job.lines), job.lines)
+
     # ---- 回滚之后 ----
     def test_rollback_skips_probe_when_unconfigured(self):
         job = panel.Job("j1", "demo", "rollback", "回滚")
@@ -1446,6 +1491,25 @@ class TestHealth(Base):
                 mock.patch.object(panel, "record_history"), \
                 mock.patch.object(panel, "probe_health") as probe:
             panel.runner_rollback(job, prj)
+        probe.assert_not_called()
+
+    def test_rollback_skips_probe_when_switched_off(self):
+        job = panel.Job("j1", "demo", "rollback", "回滚")
+        prj = self.p(health_method="cmd", health_cmd="true", health_enabled=False)
+        with mock.patch.object(panel, "remote_exec"), \
+                mock.patch.object(panel, "record_history"), \
+                mock.patch.object(panel, "probe_health") as probe:
+            panel.runner_rollback(job, prj)
+        probe.assert_not_called()
+        self.assertTrue(any("已关闭" in l for l in job.lines), job.lines)
+
+    def test_service_skips_probe_when_switched_off(self):
+        job = panel.Job("j1", "demo", "restart", "执行脚本")
+        prj = self.p(health_method="cmd", health_cmd="true", health_enabled=False,
+                     exec_start="echo hi")
+        with mock.patch.object(panel, "remote_exec"), \
+                mock.patch.object(panel, "probe_health") as probe:
+            panel.runner_service(job, prj, "restart")
         probe.assert_not_called()
 
     def test_rollback_probes_and_reports_unhealthy(self):
@@ -1482,6 +1546,37 @@ class TestHealthHttp(HttpBase):
         self.assertEqual(code, 200)
         data = json.loads(body)
         self.assertEqual(data["projects"][0]["last_health"]["state"], "unconfigured")
+
+    def test_health_disabled_reports_closed(self):
+        """总开关关掉：接口直接回「已关闭」，不去碰目标机。"""
+        panel.CFG["projects"][0]["health_enabled"] = False
+        with mock.patch.object(panel, "run_remote_capture") as remote:
+            code, body = self.get("/api/projects/demo/health")
+        self.assertEqual(code, 200, body)
+        data = json.loads(body)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["state"], "disabled")
+        self.assertIn("已关闭", data["detail"])
+        remote.assert_not_called()
+
+    def test_disabled_health_shows_up_in_config(self):
+        panel.CFG["projects"][0]["health_enabled"] = False
+        code, body = self.get("/api/config")
+        data = json.loads(body)
+        self.assertEqual(data["projects"][0]["last_health"]["state"], "disabled")
+
+    def test_save_keeps_health_switch(self):
+        payload = {
+            "id": "demo", "name": "演示", "transport": "local",
+            "workdir": self.proj_dir, "artifact": "target/demo.jar",
+            "hosts": ["localhost"],
+            "health_method": "cmd", "health_cmd": "true", "health_enabled": False,
+        }
+        code, data = self.post("/api/projects", payload)
+        self.assertEqual(code, 200, data)
+        self.assertFalse(data["project"]["health_enabled"])
+        self.assertEqual(data["project"]["last_health"]["state"], "disabled")
+        self.assertFalse(panel.find_project("demo")["health_enabled"], "开关必须落盘")
 
 
 class TestJobLogs(Base):

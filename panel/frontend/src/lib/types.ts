@@ -38,7 +38,7 @@ export type ShellMode = 'auto' | 'bash' | 'cmd' | 'none' | 'sh';
  */
 export type HealthMethod = 'http' | 'cmd' | 'port' | 'process';
 
-export type HealthState = 'healthy' | 'unhealthy' | 'unconfigured' | 'error';
+export type HealthState = 'healthy' | 'unhealthy' | 'unconfigured' | 'error' | 'disabled';
 
 export interface ProjectHealth {
   ok: boolean;
@@ -152,6 +152,8 @@ export interface Project {
   exec_cwd: string;
   env: Record<string, string>;
   port: number;
+  /** false = 健康检查总开关关掉：不探测、不做发布门禁 */
+  health_enabled: boolean;
   health_url: string;
   health_method: HealthMethod | string;
   health_cmd: string;

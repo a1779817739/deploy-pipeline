@@ -62,6 +62,7 @@ export const JOB_STATE_LABELS: Record<JobState, string> = {
   canceled: '已取消',
 };
 
+/** Order of the overview tiles; labels and hints live with the page that draws them. */
 export const STATUS_FILTERS = [
   'all',
   'running',
@@ -69,14 +70,6 @@ export const STATUS_FILTERS = [
   'missing',
   'error',
 ] as const satisfies readonly StatusFilter[];
-
-export const STATUS_FILTER_OPTIONS = [
-  { value: 'all', label: '全部' },
-  { value: 'running', label: '运行中' },
-  { value: 'deployed', label: '已部署' },
-  { value: 'missing', label: '未部署' },
-  { value: 'error', label: '查询失败' },
-] as const satisfies ReadonlyArray<{ value: StatusFilter; label: string }>;
 
 export const VIEW_MODES = ['masonry', 'grid', 'list'] as const satisfies readonly ViewMode[];
 
@@ -114,6 +107,7 @@ export const HEALTH_STATE_LABELS = {
   unhealthy: '不健康',
   unconfigured: '未配置',
   error: '检查失败',
+  disabled: '已关闭',
 } as const;
 
 /** Section ids are intentionally route-agnostic; the shell decides how to open them. */

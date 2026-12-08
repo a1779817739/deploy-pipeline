@@ -9,7 +9,6 @@ import {
   KeyRound,
   Menu,
   Moon,
-  Plus,
   RefreshCw,
   Search,
   Sun,
@@ -27,13 +26,6 @@ const navigation = [
   { to: '/settings/build', label: '构建环境', icon: Hammer },
   { to: '/settings/keys', label: 'SSH 密钥库', icon: KeyRound },
 ];
-
-const pageMeta: Record<string, { title: string; description: string }> = {
-  '/projects': { title: '项目概览', description: '管理项目、发布版本并跟踪运行状态' },
-  '/activity': { title: '最近活动', description: '查看发布、回滚与构建记录' },
-  '/settings/build': { title: '构建环境', description: '配置全局 JDK、Maven 与默认构建命令' },
-  '/settings/keys': { title: 'SSH 密钥库', description: '登记并复用部署密钥，安全连接目标服务器' },
-};
 
 function Brand() {
   return (
@@ -133,8 +125,8 @@ export function AppShell() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const location = useLocation();
   const { refreshing, refreshAll } = usePanel();
-  const { openProject, openCommandPalette } = useAppUI();
-  const meta = pageMeta[location.pathname] || pageMeta['/projects'];
+  const { openCommandPalette } = useAppUI();
+  const title = navigation.find((item) => item.to === location.pathname)?.label ?? navigation[0].label;
 
   return (
     <div className="min-h-screen bg-background text-foreground">
@@ -148,10 +140,13 @@ export function AppShell() {
           <Button variant="ghost" size="icon" className="lg:hidden" onClick={() => setMobileOpen(true)} aria-label="打开导航">
             <Menu className="size-5" />
           </Button>
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-sm font-semibold text-foreground">{meta.title}</div>
-            <div className="hidden truncate text-xs text-muted-foreground sm:block">{meta.description}</div>
-          </div>
+          {/* The shell only says where you are: titles, descriptions and primary
+              actions belong to the page, so nothing is printed twice. */}
+          <nav aria-label="当前位置" className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted-foreground">
+            <span className="hidden shrink-0 sm:inline">工作区</span>
+            <ChevronRight className="hidden size-3 shrink-0 opacity-60 sm:block" aria-hidden="true" />
+            <span className="truncate text-sm font-medium text-foreground">{title}</span>
+          </nav>
           <button
             type="button"
             onClick={openCommandPalette}
@@ -173,10 +168,6 @@ export function AppShell() {
             title="刷新状态"
           >
             <RefreshCw className={cn('size-4', refreshing && 'animate-spin')} />
-          </Button>
-          <Button size="sm" onClick={() => openProject(null)} className="gap-1.5">
-            <Plus className="size-4" />
-            <span className="hidden sm:inline">新建项目</span>
           </Button>
         </header>
 

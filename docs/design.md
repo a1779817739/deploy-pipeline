@@ -67,7 +67,7 @@ panel.py（Python 3 标准库）
 7. 远端脚本：执行停止命令（可选）→ `app` 移入 `bak/app/<ts>` → 解压到 `temp/unpack.*` → 移入 `app/` → 补执行位 → 执行启动脚本。
 8. 健康检查（`health_method` = `http` / `cmd` / `port` / `process`）：按 `health_retries × health_interval` 轮询；
    通过才算发布成功。`health_gate` 打开时（默认）不通过 → 还原 `bak/app/<ts>` + 重启 → 回滚后复探 → 本次发布失败。
-   什么都没配 = 跳过（只记录「未配置」）。
+   项目总开关 `health_enabled=false` 时不探测、不做门禁；什么都没配 = 跳过（只记录「未配置」）。
 9. 成功：清理旧备份（保留 `keep_releases` 个）、删临时包、向 `data/history.jsonl` 追加记录。
 10. 失败：启动脚本非 0，或健康检查不通过且无备份可回滚 → 任务失败并保留日志。
 
@@ -152,7 +152,8 @@ panel.py（Python 3 标准库）
 - 不做代码扫描、单测门禁之外的质量体系（单测由项目已有命令承担）。
 - 面板不安装服务器环境、不托管进程（进程由启动脚本/Tomcat 管）。
   健康检查是面板自己探的：`http`（URL）/ `cmd`（命令退出码）/ `port`（TCP）/ `process`（pgrep），
-  非 web 项目用后三种，通过 `health_gate` 决定失败是否自动回滚。
+  非 web 项目用后三种，通过 `health_gate` 决定失败是否自动回滚；
+  项目级的 `health_enabled` 总开关关掉后不探测、不做门禁（卡片显示「检查已关闭」）。
 
 ## 7. 安全边界
 

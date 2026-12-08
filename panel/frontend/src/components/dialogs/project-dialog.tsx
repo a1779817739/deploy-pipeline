@@ -67,6 +67,7 @@ type ProjectFormState = {
   ssh_key: string;
   ssh_key_ref: string;
   port: string;
+  health_enabled: boolean;
   health_url: string;
   health_method: string;
   health_cmd: string;
@@ -103,6 +104,7 @@ const emptyForm: ProjectFormState = {
   ssh_key: '',
   ssh_key_ref: '',
   port: '',
+  health_enabled: true,
   health_url: '',
   health_method: 'http',
   health_cmd: '',
@@ -181,6 +183,7 @@ function createForm(project: Project | null | undefined, defaults: PanelDefaults
     ssh_key: project.ssh_key || '',
     ssh_key_ref: project.ssh_key_ref || '',
     port: project.port ? text(project.port) : '',
+    health_enabled: project.health_enabled !== false,
     health_url: project.health_url || '',
     health_method: project.health_method || 'http',
     health_cmd: project.health_cmd || '',
@@ -306,6 +309,7 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
       ssh_key: form.ssh_key.trim(),
       ssh_key_ref: form.ssh_key_ref,
       port: parseNumber(form.port),
+      health_enabled: form.health_enabled,
       health_url: form.health_url.trim(),
       health_method: form.health_method || 'http',
       health_cmd: form.health_cmd.trim(),
@@ -669,91 +673,124 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
                   title="发布与健康检查"
                   description="发布/重启之后按这里的方式探一次：通过才算发布成功，不通过自动回滚（可关闭）。非 web 项目用「执行命令 / 端口 / 进程」，不需要 /health 接口。"
                 >
+                  <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-muted/40 px-3 py-3">
+                    <div className="space-y-1">
+                      <Label htmlFor="project-health-enabled" className="text-[13px]">启用健康检查</Label>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        关掉后不再探测（项目卡片显示「检查已关闭」），发布也不会因为健康检查失败而回滚。不需要探活的项目可以关掉，省掉每次 SSH 探测。
+                      </p>
+                    </div>
+                    <Switch
+                      id="project-health-enabled"
+                      checked={form.health_enabled}
+                      onCheckedChange={(checked) => updateField('health_enabled', checked)}
+                    />
+                  </div>
+
                   <div className="grid gap-4 sm:grid-cols-2">
-                    <Field
-                      id="project-health-method"
-                      label="健康检查方式"
-                      hint={HEALTH_METHOD_OPTIONS.find((option) => option.value === form.health_method)?.hint}
-                    >
-                      <Select
-                        id="project-health-method"
-                        name="health_method"
-                        value={form.health_method}
-                        onChange={(event) => updateField('health_method', event.target.value)}
-                      >
-                        {HEALTH_METHOD_OPTIONS.map((option) => (
-                          <option key={option.value} value={option.value}>{option.label}</option>
-                        ))}
-                      </Select>
-                    </Field>
-                    {form.health_method === 'http' && (
-                      <Field id="project-health-url" label="健康检查 URL" hint="任意返回 2xx / 3xx 的地址。">
-                        <Input
-                          id="project-health-url"
-                          name="health_url"
-                          value={form.health_url}
-                          onChange={(event) => updateField('health_url', event.target.value)}
-                          placeholder="http://127.0.0.1:8081/health"
-                          autoCapitalize="none"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          className="font-mono"
-                        />
-                      </Field>
-                    )}
-                    {form.health_method === 'cmd' && (
-                      <Field
-                        id="project-health-cmd"
-                        label="健康检查命令"
-                        className="sm:col-span-2"
-                        hint="在服务器产物目录（app/）里执行；退出码 0 视为健康。例：pgrep -f statistic-jar-with-dependencies.jar"
-                      >
-                        <Input
-                          id="project-health-cmd"
-                          name="health_cmd"
-                          value={form.health_cmd}
-                          onChange={(event) => updateField('health_cmd', event.target.value)}
-                          placeholder="pgrep -f my-worker.jar"
-                          autoCapitalize="none"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          className="font-mono"
-                        />
-                      </Field>
-                    )}
-                    {form.health_method === 'port' && (
-                      <Field id="project-health-port" label="检查端口" hint="留空 = 用上面的「服务端口」；TCP 能连上就算健康。">
-                        <Input
-                          id="project-health-port"
-                          name="health_port"
-                          type="number"
-                          min="0"
-                          max="65535"
-                          value={form.health_port}
-                          onChange={(event) => updateField('health_port', event.target.value)}
-                          placeholder={form.port || '8081'}
-                        />
-                      </Field>
-                    )}
-                    {form.health_method === 'process' && (
-                      <Field
-                        id="project-health-process"
-                        label="进程关键字"
-                        className="sm:col-span-2"
-                        hint="用 pgrep -f 匹配命令行（子串匹配）。例：my-worker.jar、/opt/app/my-binary"
-                      >
-                        <Input
-                          id="project-health-process"
-                          name="health_process"
-                          value={form.health_process}
-                          onChange={(event) => updateField('health_process', event.target.value)}
-                          placeholder="my-worker.jar"
-                          autoCapitalize="none"
-                          autoCorrect="off"
-                          spellCheck={false}
-                          className="font-mono"
-                        />
-                      </Field>
+                    {form.health_enabled ? (
+                      <>
+                        <Field
+                          id="project-health-method"
+                          label="健康检查方式"
+                          hint={HEALTH_METHOD_OPTIONS.find((option) => option.value === form.health_method)?.hint}
+                        >
+                          <Select
+                            id="project-health-method"
+                            name="health_method"
+                            value={form.health_method}
+                            onChange={(event) => updateField('health_method', event.target.value)}
+                          >
+                            {HEALTH_METHOD_OPTIONS.map((option) => (
+                              <option key={option.value} value={option.value}>{option.label}</option>
+                            ))}
+                          </Select>
+                        </Field>
+                        {form.health_method === 'http' && (
+                          <Field id="project-health-url" label="健康检查 URL" hint="任意返回 2xx / 3xx 的地址。">
+                            <Input
+                              id="project-health-url"
+                              name="health_url"
+                              value={form.health_url}
+                              onChange={(event) => updateField('health_url', event.target.value)}
+                              placeholder="http://127.0.0.1:8081/health"
+                              autoCapitalize="none"
+                              autoCorrect="off"
+                              spellCheck={false}
+                              className="font-mono"
+                            />
+                          </Field>
+                        )}
+                        {form.health_method === 'cmd' && (
+                          <Field
+                            id="project-health-cmd"
+                            label="健康检查命令"
+                            className="sm:col-span-2"
+                            hint="在服务器产物目录（app/）里执行；退出码 0 视为健康。例：pgrep -f statistic-jar-with-dependencies.jar"
+                          >
+                            <Input
+                              id="project-health-cmd"
+                              name="health_cmd"
+                              value={form.health_cmd}
+                              onChange={(event) => updateField('health_cmd', event.target.value)}
+                              placeholder="pgrep -f my-worker.jar"
+                              autoCapitalize="none"
+                              autoCorrect="off"
+                              spellCheck={false}
+                              className="font-mono"
+                            />
+                          </Field>
+                        )}
+                        {form.health_method === 'port' && (
+                          <Field id="project-health-port" label="检查端口" hint="留空 = 用上面的「服务端口」；TCP 能连上就算健康。">
+                            <Input
+                              id="project-health-port"
+                              name="health_port"
+                              type="number"
+                              min="0"
+                              max="65535"
+                              value={form.health_port}
+                              onChange={(event) => updateField('health_port', event.target.value)}
+                              placeholder={form.port || '8081'}
+                            />
+                          </Field>
+                        )}
+                        {form.health_method === 'process' && (
+                          <Field
+                            id="project-health-process"
+                            label="进程关键字"
+                            className="sm:col-span-2"
+                            hint="用 pgrep -f 匹配命令行（子串匹配）。例：my-worker.jar、/opt/app/my-binary"
+                          >
+                            <Input
+                              id="project-health-process"
+                              name="health_process"
+                              value={form.health_process}
+                              onChange={(event) => updateField('health_process', event.target.value)}
+                              placeholder="my-worker.jar"
+                              autoCapitalize="none"
+                              autoCorrect="off"
+                              spellCheck={false}
+                              className="font-mono"
+                            />
+                          </Field>
+                        )}
+                        <Field id="project-health-retries" label="健康检查重试" hint="重试次数，间隔使用全局默认值。">
+                          <Input
+                            id="project-health-retries"
+                            name="health_retries"
+                            type="number"
+                            min="0"
+                            value={form.health_retries}
+                            onChange={(event) => updateField('health_retries', event.target.value)}
+                            placeholder="30"
+                          />
+                        </Field>
+                      </>
+                    ) : (
+                      <p className="rounded-lg border border-dashed border-border px-3 py-2 text-xs leading-relaxed text-muted-foreground sm:col-span-2">
+                        健康检查已关闭：发布只按启动脚本退出码判断，不再探活、不再自动回滚。
+                      </p>
                     )}
                     <Field id="project-keep-releases" label="保留版本数" hint="服务器端保留的历史备份数量。">
                       <Input
@@ -766,30 +803,21 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
                         placeholder="5"
                       />
                     </Field>
-                    <Field id="project-health-retries" label="健康检查重试" hint="重试次数，间隔使用全局默认值。">
-                      <Input
-                        id="project-health-retries"
-                        name="health_retries"
-                        type="number"
-                        min="0"
-                        value={form.health_retries}
-                        onChange={(event) => updateField('health_retries', event.target.value)}
-                        placeholder="30"
-                      />
-                    </Field>
-                    <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-muted/40 px-3 py-3 sm:col-span-2">
-                      <div className="space-y-1">
-                        <Label htmlFor="project-health-gate" className="text-[13px]">健康检查不通过就自动回滚</Label>
-                        <p className="text-xs leading-relaxed text-muted-foreground">
-                          关掉后只把结果写进发布日志，发布仍按启动脚本退出码算成功。
-                        </p>
+                    {form.health_enabled && (
+                      <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-muted/40 px-3 py-3 sm:col-span-2">
+                        <div className="space-y-1">
+                          <Label htmlFor="project-health-gate" className="text-[13px]">健康检查不通过就自动回滚</Label>
+                          <p className="text-xs leading-relaxed text-muted-foreground">
+                            关掉后只把结果写进发布日志，发布仍按启动脚本退出码算成功。
+                          </p>
+                        </div>
+                        <Switch
+                          id="project-health-gate"
+                          checked={form.health_gate}
+                          onCheckedChange={(checked) => updateField('health_gate', checked)}
+                        />
                       </div>
-                      <Switch
-                        id="project-health-gate"
-                        checked={form.health_gate}
-                        onCheckedChange={(checked) => updateField('health_gate', checked)}
-                      />
-                    </div>
+                    )}
                   </div>
                 </FormSection>
 

@@ -2,12 +2,13 @@ import { useEffect, useMemo, useState, type DragEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Activity,
+  Boxes,
   ChevronRight,
   CircleAlert,
   CircleCheck,
+  CircleDashed,
   Clock3,
   Copy,
-  FlaskConical,
   GripVertical,
   HeartPulse,
   History,
@@ -18,11 +19,12 @@ import {
   Package,
   Play,
   Plus,
-  RotateCcw,
+  PowerOff,
   Search,
   Server,
   Settings2,
   Trash2,
+  type LucideIcon,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui';
@@ -37,7 +39,7 @@ import {
 import { Input } from '@/components/ui';
 import { usePanel } from '@/components/panel-provider';
 import { useAppUI } from '@/components/app-ui';
-import { STATUS_FILTER_OPTIONS, STORAGE_KEYS } from '@/lib/constants';
+import { STATUS_FILTERS, STORAGE_KEYS } from '@/lib/constants';
 import { formatRelativeTime } from '@/lib/format';
 import type { HealthState, Project, ProjectHealth, ProjectStatus, StatusFilter, ViewMode } from '@/lib/types';
 import { cn, hueFor, initials } from '@/lib/utils';
@@ -101,12 +103,15 @@ const HEALTH_META: Record<HealthState, { label: string; tone: StatusMeta['tone']
   unhealthy: { label: '不健康', tone: 'danger', dot: 'bg-destructive' },
   unconfigured: { label: '未配健康检查', tone: 'neutral', dot: 'bg-muted-foreground' },
   error: { label: '健康检查失败', tone: 'warning', dot: 'bg-warning' },
+  disabled: { label: '检查已关闭', tone: 'neutral', dot: 'bg-muted-foreground' },
 };
 
 /**
  * Health is a separate probe from "已部署": the directory existing says nothing
  * about whether the process is alive, which is exactly the complaint that
  * non-web projects never got a real check.
+ *
+ * 项目配置里「启用健康检查」关掉后不再探测，这里只如实显示「已关闭」。
  */
 function HealthBadge({ health }: { health?: ProjectHealth }) {
   if (!health) return null;
@@ -128,7 +133,7 @@ function HealthBadge({ health }: { health?: ProjectHealth }) {
         meta.tone === 'neutral' && 'bg-muted text-muted-foreground',
       )}
     >
-      <HeartPulse className="size-3" />
+      {health.state === 'disabled' ? <PowerOff className="size-3" /> : <HeartPulse className="size-3" />}
       {meta.label}
     </Badge>
   );
@@ -158,10 +163,12 @@ function ProjectMenu({ project, busy }: { project: Project; busy: boolean }) {
           <History className="size-4" /> 历史版本
         </DropdownMenuItem>
         <DropdownMenuItem
-          disabled={busy}
+          disabled={busy || project.health_enabled === false}
           onSelect={() => {
             void refreshHealth(project.id, { fresh: true }).then((result) => {
-              if (result.state === 'unconfigured') {
+              if (result.state === 'disabled') {
+                toast.error('健康检查已关闭（编辑配置 → 发布与健康检查 → 启用健康检查）');
+              } else if (result.state === 'unconfigured') {
                 toast.error('没有配置健康检查（编辑配置 → 服务器 → 发布与健康检查）');
               } else if (result.ok) {
                 toast.success(`健康检查通过：${result.detail || result.method_label || ''}`);
@@ -171,7 +178,7 @@ function ProjectMenu({ project, busy }: { project: Project; busy: boolean }) {
             });
           }}
         >
-          <HeartPulse className="size-4" /> 检查健康
+          <HeartPulse className="size-4" /> {project.health_enabled === false ? '健康检查已关闭' : '检查健康'}
         </DropdownMenuItem>
         <DropdownMenuItem disabled={busy} onSelect={() => void runProjectAction(project, 'history')}>
           <Server className="size-4" /> 服务器备份
@@ -241,15 +248,15 @@ function ProjectCard({
           {initials(project.name || project.id)}
         </div>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <h3 className="truncate text-[15px] font-semibold tracking-tight text-foreground">{project.name || project.id}</h3>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <h3 className="min-w-24 truncate text-[15px] font-semibold tracking-tight text-foreground">{project.name || project.id}</h3>
             <StatusBadge meta={meta} />
             <HealthBadge health={projectHealth} />
           </div>
-          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <span className="font-mono text-[11px]">{project.id}</span>
-            <span className="text-border">·</span>
-            <button type="button" onClick={() => openHistory(project)} className="inline-flex items-center gap-1 transition-colors hover:text-primary">
+          <div className="mt-1.5 flex items-center gap-2 text-xs text-muted-foreground">
+            <span className="truncate font-mono text-[11px]" title={project.id}>{project.id}</span>
+            <span className="shrink-0 text-border">·</span>
+            <button type="button" onClick={() => openHistory(project)} className="inline-flex shrink-0 items-center gap-1 transition-colors hover:text-primary">
               <History className="size-3" /> {historyCounts[project.id] || 0} 个版本
             </button>
           </div>
@@ -360,7 +367,7 @@ function ProjectListRow({ project }: { project: Project }) {
         </div>
       </div>
       <div className="min-w-0">
-        <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">当前版本</div>
+        <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground md:hidden">当前版本</div>
         {version ? <button type="button" onClick={() => void copyText(version)} className="mt-1 block max-w-full truncate font-mono text-xs text-foreground hover:text-primary" title={version}>{version}</button> : <div className="mt-1 text-xs text-muted-foreground">—</div>}
       </div>
       <div className="flex flex-wrap items-center gap-2">
@@ -383,6 +390,19 @@ function ProjectListRow({ project }: { project: Project }) {
     </div>
   );
 }
+
+/**
+ * One summary per state, and that summary *is* the filter: the numbers used to
+ * be printed twice (stat cards + filter chips), so they now live in the control
+ * the user actually clicks.
+ */
+const FILTER_TILES: Record<StatusFilter, { label: string; hint: string; icon: LucideIcon; iconTone: string }> = {
+  all: { label: '全部项目', hint: '当前工作区', icon: LayoutGrid, iconTone: 'bg-accent text-primary' },
+  running: { label: '运行中', hint: '发布 / 演练任务', icon: Activity, iconTone: 'bg-accent text-primary' },
+  deployed: { label: '已部署', hint: '部署目录就位', icon: CircleCheck, iconTone: 'bg-success-soft text-success' },
+  missing: { label: '未部署', hint: '目标目录不存在', icon: CircleDashed, iconTone: 'bg-muted text-muted-foreground' },
+  error: { label: '查询失败', hint: '查询或发布异常', icon: CircleAlert, iconTone: 'bg-danger-soft text-destructive' },
+};
 
 export function ProjectsPage() {
   const { projects, statuses, jobs, loading, error, refreshAll, reorderProject } = usePanel();
@@ -449,13 +469,6 @@ export function ProjectsPage() {
     return () => window.clearTimeout(timer);
   }, [focusId, filter, filtered.length, searchParams, setSearchParams]);
 
-  const stats = [
-    { label: '项目总数', value: counts.all, hint: '当前工作区', icon: LayoutGrid, tone: 'text-primary bg-accent' },
-    { label: '运行中', value: counts.running, hint: '发布 / 演练任务', icon: Activity, tone: 'text-primary bg-accent' },
-    { label: '已部署', value: counts.deployed, hint: '服务状态正常', icon: CircleCheck, tone: 'text-success bg-success-soft' },
-    { label: '需关注', value: counts.missing + counts.error, hint: `${counts.missing} 个未部署 · ${counts.error} 个异常`, icon: CircleAlert, tone: 'text-warning bg-warning-soft' },
-  ];
-
   function changeFilter(next: StatusFilter) {
     const params = new URLSearchParams(searchParams);
     if (next === 'all') params.delete('filter');
@@ -487,24 +500,20 @@ export function ProjectsPage() {
     setDraggingId('');
   }
 
-  if (loading) {
-    return (
-      <div className="space-y-6">
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">{[0, 1, 2, 3].map((item) => <div key={item} className="h-28 animate-pulse rounded-xl border border-border bg-card" />)}</div>
-        <div className="grid gap-4 md:grid-cols-2">{[0, 1].map((item) => <div key={item} className="h-80 animate-pulse rounded-xl border border-border bg-card" />)}</div>
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">项目概览</h1>
-          <p className="mt-1 text-sm text-muted-foreground">集中管理部署项目，快速发布、回滚并查看实时状态。</p>
+      <header className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <div className="flex min-w-0 items-start gap-3">
+          <span className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-border bg-card text-primary shadow-card">
+            <Boxes className="size-5" strokeWidth={1.8} aria-hidden="true" />
+          </span>
+          <div className="min-w-0 space-y-1">
+            <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">项目概览</h1>
+            <p className="max-w-2xl text-sm leading-6 text-muted-foreground">集中管理部署项目，快速发布、回滚并查看实时状态。</p>
+          </div>
         </div>
         <Button onClick={() => openProject(null)}><Plus className="size-4" />新建项目</Button>
-      </div>
+      </header>
 
       {error && (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-destructive/20 bg-danger-soft px-4 py-3 text-sm text-destructive">
@@ -513,52 +522,59 @@ export function ProjectsPage() {
         </div>
       )}
 
-      <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-        {stats.map((stat) => {
-          const Icon = stat.icon;
-          return (
-            <div key={stat.label} className="rounded-xl border border-border bg-card p-4 shadow-card">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-muted-foreground">{stat.label}</span>
-                <span className={cn('flex size-8 items-center justify-center rounded-lg', stat.tone)}><Icon className="size-4" /></span>
-              </div>
-              <div className="mt-3 text-2xl font-semibold tracking-tight text-foreground">{stat.value}</div>
-              <div className="mt-1 text-[11px] text-muted-foreground">{stat.hint}</div>
+      {loading ? (
+        <>
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+            {STATUS_FILTERS.map((value) => <div key={value} className="h-[104px] animate-pulse rounded-xl border border-border bg-card" />)}
+          </div>
+          <div className="grid gap-4 md:grid-cols-2">
+            {[0, 1].map((item) => <div key={item} className="h-80 animate-pulse rounded-xl border border-border bg-card" />)}
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5" role="group" aria-label="按状态筛选项目">
+            {STATUS_FILTERS.map((value) => {
+              const tile = FILTER_TILES[value];
+              const Icon = tile.icon;
+              const active = filter === value;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => changeFilter(value)}
+                  aria-pressed={active}
+                  className={cn(
+                    'flex flex-col rounded-xl border p-4 text-left shadow-card transition-colors',
+                    active ? 'border-primary/45 bg-accent' : 'border-border bg-card hover:border-primary/30 hover:bg-muted/40',
+                  )}
+                >
+                  <span className="flex items-start justify-between gap-2">
+                    <span className={cn('text-xs font-medium', active ? 'text-accent-foreground' : 'text-muted-foreground')}>{tile.label}</span>
+                    <span className={cn('flex size-8 items-center justify-center rounded-lg', tile.iconTone)}><Icon className="size-4" /></span>
+                  </span>
+                  <span className={cn('mt-3 text-2xl font-semibold leading-none tracking-tight', active ? 'text-primary' : 'text-foreground')}>{counts[value]}</span>
+                  <span className="mt-1.5 text-[11px] text-muted-foreground">{tile.hint}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <div className="relative min-w-0 sm:max-w-xs sm:flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索项目、主机或版本…" className="pl-9" />
             </div>
-          );
-        })}
-      </div>
-
-      <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-3 lg:flex-row lg:items-center">
-        <div className="flex gap-1 overflow-x-auto">
-          {STATUS_FILTER_OPTIONS.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              onClick={() => changeFilter(option.value)}
-              className={cn(
-                'inline-flex shrink-0 items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium transition-colors',
-                filter === option.value ? 'bg-accent text-accent-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground',
-              )}
-            >
-              {option.label}
-              <span className={cn('rounded px-1.5 py-0.5 font-mono text-[10px]', filter === option.value ? 'bg-background/70' : 'bg-muted')}>{counts[option.value]}</span>
-            </button>
-          ))}
-        </div>
-        <div className="flex flex-1 items-center gap-2 lg:justify-end">
-          <div className="relative min-w-0 flex-1 lg:max-w-xs">
-            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索项目、主机或版本…" className="pl-9" />
+            {query.trim() && <span className="text-[11px] text-muted-foreground">找到 {filtered.length} 个项目</span>}
+            <div className="ml-auto flex items-center rounded-lg border border-border bg-card p-1">
+              <Button variant={view === 'grid' ? 'secondary' : 'ghost'} size="icon" className="size-7" onClick={() => changeView('grid')} aria-label="卡片视图"><LayoutGrid className="size-4" /></Button>
+              <Button variant={view === 'list' ? 'secondary' : 'ghost'} size="icon" className="size-7" onClick={() => changeView('list')} aria-label="列表视图"><List className="size-4" /></Button>
+            </div>
           </div>
-          <div className="flex items-center rounded-lg border border-border bg-muted/50 p-1">
-            <Button variant={view === 'grid' ? 'secondary' : 'ghost'} size="icon" className="size-8" onClick={() => changeView('grid')} aria-label="卡片视图"><LayoutGrid className="size-4" /></Button>
-            <Button variant={view === 'list' ? 'secondary' : 'ghost'} size="icon" className="size-8" onClick={() => changeView('list')} aria-label="列表视图"><List className="size-4" /></Button>
-          </div>
-        </div>
-      </div>
+        </>
+      )}
 
-      {filtered.length === 0 ? (
+      {!loading && (filtered.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border bg-card px-6 py-20 text-center">
           <div className="flex size-14 items-center justify-center rounded-2xl bg-accent text-accent-foreground"><Search className="size-6" /></div>
           <h2 className="mt-4 text-base font-semibold text-foreground">{projects.length ? '没有匹配的项目' : '还没有项目'}</h2>
@@ -576,7 +592,7 @@ export function ProjectsPage() {
           </div>
           {filtered.map((project) => <ProjectListRow key={project.id} project={project} />)}
         </div>
-      )}
+      ))}
     </div>
   );
 }

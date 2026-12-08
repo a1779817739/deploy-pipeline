@@ -223,9 +223,12 @@ Windows 上如果有 Git Bash，`local` 模式的脚本也能跑；`ssh` 模式�
 | `process` | `pgrep -f health_process` 能匹配到进程 | 没端口、只跑后台循环的进程 |
 
 - `health_retries` / `health_interval`：最多探几次、每次间隔几秒（默认 30 × 2s）。
+- `health_enabled`（默认开）：**健康检查总开关**。项目配置 →「服务器」→ 发布与健康检查里可以关掉：
+  关掉后完全不再探测（卡片显示 `检查已关闭`），发布不做健康门禁，回滚 / 重启后也不探——
+  不需要探活的项目可以省掉每次的 SSH 探测。
 - `health_gate`（默认开）：探不过就**自动回滚到上一个版本并重启**，这次发布以失败结束
   （日志里会写明建议人工确认）；关掉后只把结果写进日志，发布仍按启动脚本退出码算成功。
-- 项目卡片上会显示 `健康 / 不健康 / 未配健康检查`，悬停能看到最近一次的原因和时间。
+- 项目卡片上会显示 `健康 / 不健康 / 未配健康检查 / 检查已关闭`，悬停能看到最近一次的原因和时间。
   页面走 `GET /api/projects/<id>/health`（单次探测，结果在内存里缓存十几秒）。
 - **什么都没填 = 不检查**，行为和以前完全一样。
 
@@ -332,7 +335,7 @@ Maven：❌ 系统找不到指定的文件
 | **演练** | 只上传解包检查，**不改动 app/、不备份、不执行脚本、不探健康** |
 | **回滚** | 把 `bak/` 里最近的一份换回 `app/`；弹窗里填时间戳可回到指定备份 |
 | 卡片 · `历史版本 N` | 打开该项目的发布记录列表（版本 / 提交 / 主机 / 包大小），点一行看构建详情（含「查看日志」） |
-| 卡片 · 健康徽标 | `健康 / 不健康 / 未配健康检查`，悬停看最近一次的原因与时间 |
+| 卡片 · 健康徽标 | `健康 / 不健康 / 未配健康检查 / 检查已关闭`，悬停看最近一次的原因与时间 |
 | `⋯` → 检查健康 | 立刻探一次（不受缓存影响），结果用 toast 和徽标同时体现 |
 | `⋯` → 执行脚本 | 在部署目录里再跑一次启动命令，跑完顺带探一次健康（不健康则本次操作算失败） |
 | `⋯` → 历史版本 | 同卡片上的 `历史版本 N`，面板本地记录，不用连服务器 |
@@ -367,7 +370,7 @@ Maven：❌ 系统找不到指定的文件
 ```
 
 单项目可覆盖：`transport`、`hosts`、`remote_root`、`ssh_*`、`ssh_key_ref`、`keep_releases`、`exec`、`exec_start`、`env`、`shell`、`deploy_mode`，
-以及健康检查相关的 `health_method` / `health_url` / `health_cmd` / `health_port` / `health_process` / `health_retries` / `health_interval` / `health_gate`。
+以及健康检查相关的 `health_enabled`（总开关）/ `health_method` / `health_url` / `health_cmd` / `health_port` / `health_process` / `health_retries` / `health_interval` / `health_gate`。
 
 `ssh_key_ref` 指向 `ssh_keys` 里的 `id`；填了它，密钥库里的 `user` / `port` 优先于项目手填值。
 
@@ -562,7 +565,7 @@ pnpm build        # 构建到 ../static/，后端可直接 serve
 
 ```bash
 cd deploy-pipeline/panel
-python -m unittest test_panel.py      # 166 项：打包/摘要/版本号时区/作业日志/记录保留(日志+历史+构建包)/Tomcat/配置/HTTP/密钥库/公钥/路径穿越/历史记录/健康检查
+python -m unittest test_panel.py      # 177 项：打包/摘要/版本号时区/作业日志/记录保留(日志+历史+构建包)/Tomcat/配置/HTTP/密钥库/公钥/路径穿越/历史记录/健康检查(含总开关)
 python test_simple_e2e.py             # 7 项：真跑发布/备份/失败还原/演练/保留策略/回滚/不越界
 ```
 
@@ -595,6 +598,7 @@ deploy-pipeline/
 | `没有可回滚的备份` | 首次部署还没产生备份 |
 | 打包后二进制没有执行权限 | 在项目的 `exec` 里加上文件名或 glob |
 | 填了健康检查却一直显示「未配健康检查」 | 方式选中的那一项没填：`http` 要 URL、`cmd` 要命令、`port` 要端口、`process` 要关键字 |
+| 卡片一直显示「检查已关闭」 | 项目的健康检查总开关关掉了：编辑配置 → 服务器 → 发布与健康检查 → 打开「启用健康检查」 |
 | 发布被自动回滚了 | 健康检查没通过。日志里有 `✗ 健康检查未通过：…`，按那条原因修（端口/接口/进程名）；只想先发上去就关掉「不过就自动回滚」 |
 | 非 web 项目怎么判健康 | 用 `cmd` 或 `process`。例：`pgrep -f statistic-jar-with-dependencies.jar`；`cmd` 方式与 `sh -c` 不同，不会自己匹配自己 |
 | 重启面板后作业日志会没吗 | **不会**：输出实时推给浏览器，同时落盘到 `data/logs/<作业 id>.log`。默认只留最近 7 天（可在「构建环境 → 记录保留」里改，0 = 不清理） |
