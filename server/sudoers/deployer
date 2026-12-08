@@ -1,0 +1,20 @@
+# 由 install-server.sh 替换 @PLACEHOLDER@ 后写入 /etc/sudoers.d/<user>
+# 只授予"重启/查询本服务"与"在 releases 内切软链"的最小权限。
+Defaults:@DEPLOY_USER@ !requiretty
+
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /bin/systemctl restart @SERVICE_NAME@
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /bin/systemctl stop @SERVICE_NAME@
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /bin/systemctl start @SERVICE_NAME@
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /bin/systemctl status @SERVICE_NAME@
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /bin/systemctl is-active @SERVICE_NAME@
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl restart @SERVICE_NAME@
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl stop @SERVICE_NAME@
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl start @SERVICE_NAME@
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl status @SERVICE_NAME@
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl is-active @SERVICE_NAME@
+
+# 把 current 软链指向 releases 下某个目录（回滚/切版靠这条）
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /bin/ln -sfn @APP_ROOT@/releases/* @APP_ROOT@/current
+@DEPLOY_USER@ ALL=(root) NOPASSWD: /usr/bin/ln -sfn @APP_ROOT@/releases/* @APP_ROOT@/current
+
+# 注意：不要给 @DEPLOY_USER@ 加入 sudo 组，也不要给 ALL=(ALL) NOPASSWD:ALL。

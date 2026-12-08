@@ -1,0 +1,29 @@
+# deploy.conf — 自建部署的配置。放在 hooks/ 同目录（或 selfhost/ 下）。
+# 这个文件只存在于服务器上，不要提交进代码仓库。
+
+# ---------- 应用与服务 ----------
+APP_NAME=app
+APP_ROOT=/opt/app
+SERVICE_NAME=app
+
+# 只有推送到这个分支才部署
+DEPLOY_BRANCH=main
+
+# ---------- 构建 ----------
+# 构建目录（与 releases 分开，避免污染运行目录）
+BUILD_ROOT=/opt/app/build
+
+# 项目构建命令（在检出后的构建目录里执行）
+# Java:   BUILD_CMD='mvn -B -ntp -DskipTests package'
+# Node:   BUILD_CMD='npm ci && npm run build'
+# Go:     BUILD_CMD='CGO_ENABLED=0 go build -o bin/app ./cmd/app'
+BUILD_CMD=''
+
+# 构建产物路径（相对构建目录或绝对路径）
+# Java:   ARTIFACT_PATH=target/app.jar
+# 前端:   ARTIFACT_PATH=dist
+# 纯静态: ARTIFACT_PATH=.（默认，整棵树打包）
+ARTIFACT_PATH=''
+
+# 保留几个构建目录
+KEEP_BUILD_DIRS=3

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+#
+# post-receive.template — 装进裸仓库 hooks/post-receive 的模板。
+#
+# install-selfhost.sh 会在文件开头插入一段头部（设置 DEPLOY_TOOL_DIR / APP_ROOT /
+# LOG_FILE 等绝对路径），再原样拼接本模板，生成最终钩子。
+# 因此本文件里的路径变量都由头部提供，不要写死。
+#
+# 原理：git 在收到 push 后调用本钩子，stdin 逐行给出
+#   <旧提交> <新提交> <引用名>
+# 只处理 refs/heads/<DEPLOY_BRANCH>，并把构建部署放到后台异步执行，
+# 让 git push 立刻返回（构建耗时几分钟也不会卡住客户端）。
+#
+set -uo pipefail
+
+# 配置：优先用头部给定的路径，其次同目录
+CFG="${APP_ROOT}/deploy.conf"
+if [[ -f "$CFG" ]]; then
+  # shellcheck disable=SC1090
+  . "$CFG"
+fi
+
+REPO_DIR="${GIT_DIR:-$(pwd)}"
+DEPLOY_BRANCH="${DEPLOY_BRANCH:-main}"
+LOG="${LOG_FILE:-/var/log/git-deploy.log}"
+TOOL="${DEPLOY_TOOL_DIR:-${APP_ROOT}/bin}"
+
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+touch "$LOG" 2>/dev/null || true
+
+log() { printf '[%s] hook %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
+
+log "收到 push（仓库 $REPO_DIR）"
+
+while read -r oldrev newrev refname; do
+  [[ "$refname" == refs/heads/* ]] || continue
+  branch="${refname#refs/heads/}"
+
+  if [[ "$branch" != "$DEPLOY_BRANCH" ]]; then
+    log "分支 $branch 不是部署分支（$DEPLOY_BRANCH），跳过"
+    continue
+  fi
+
+  # 删除分支时 newrev 全 0
+  if [[ "$newrev" =~ ^0+$ ]]; then
+    log "分支 $branch 被删除，跳过部署"
+    continue
+  fi
+
+  log "触发：$branch $oldrev -> ${newrev:0:7}"
+
+  if [[ ! -x "$TOOL/build-and-deploy.sh" ]]; then
+    log "✗ 找不到 $TOOL/build-and-deploy.sh，部署未执行"
+    continue
+  fi
+
+  # 后台执行：脱离当前会话，push 立刻返回
+  nohup bash "$TOOL/build-and-deploy.sh" "$REPO_DIR" "$newrev" "$branch" \
+    >>"$LOG" 2>&1 &
+  log "已在后台启动构建部署（pid $!）"
+done
+
+log "hook 结束（构建仍在后台进行，用 tail -f $LOG 观察）"
+exit 0

@@ -1,0 +1,72 @@
+# GitLab CI 等价实现。放到仓库根目录，按需改 build 阶段的镜像与命令。
+#
+# 需要的 CI/CD Variables（Settings → CI/CD → Variables）：
+#   SSH_HOST            服务器地址
+#   SSH_PORT            22（可选）
+#   SSH_USER            deployer（可选）
+#   SSH_PRIVATE_KEY     File 或 Variable 类型，完整私钥内容（勾 Masked）
+#   SSH_KNOWN_HOSTS     可选，服务器 host key（推荐，用于固定指纹）
+
+stages:
+  - build
+  - deploy
+
+variables:
+  APP_NAME: app
+  ARTIFACT_PATH: target/app.jar
+  BUILD_CMD: "mvn -B -DskipTests package"
+  APP_ROOT: /opt/app
+  SERVICE_NAME: app
+  OUT_DIR: dist-pkg
+
+default:
+  image: eclipse-temurin:21-jdk
+  # Node 项目改成：image: node:20
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends openssh-client ca-certificates curl >/dev/null
+  cache:
+    key: "$CI_COMMIT_REF_SLUG"
+    paths:
+      - .m2/repository
+
+build:
+  stage: build
+  script:
+    - bash ci/build.sh
+  artifacts:
+    paths:
+      - dist-pkg/*.tar.gz
+    expire_in: 14 days
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+deploy:
+  stage: deploy
+  needs: ["build"]
+  resource_group: deploy_production   # 串行部署，避免并发抢服务器
+  environment:
+    name: production
+    url: $APP_URL
+  script:
+    - bash ci/remote-deploy.sh
+  variables:
+    DEPLOY_DRY_RUN: "0"
+    GIT_STRATEGY: none
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+# 手动演练按钮（Web 触发时把 DEPLOY_DRY_RUN 改成 1）
+deploy:dry-run:
+  stage: deploy
+  needs: ["build"]
+  resource_group: deploy_production
+  when: manual
+  allow_failure: true
+  script:
+    - bash ci/remote-deploy.sh
+  variables:
+    DEPLOY_DRY_RUN: "1"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"

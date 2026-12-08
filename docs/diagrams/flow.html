@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  :root{
+    --bg:#f4f6f9; --surface:#ffffff; --surface2:#fafbfd; --surface3:#f2f4f8;
+    --border:#e6e9ef; --border2:#d5dae3;
+    --text:#1b2432; --text2:#5a6577; --text3:#8b95a5;
+    --accent:#3b6cf6; --accent-soft:rgba(59,108,246,.09);
+    --ok:#0f9d63; --ok-soft:rgba(15,157,99,.10);
+    --warn:#b7791f; --warn-soft:rgba(183,121,31,.12);
+    --bad:#d64545; --bad-soft:rgba(214,69,69,.10);
+    --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",sans-serif;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    width:1560px;background:var(--bg);color:var(--text);
+    font:13px/1.5 var(--sans);-webkit-font-smoothing:antialiased;padding:30px 28px 28px;
+  }
+
+  .head{display:flex;align-items:flex-end;gap:14px;margin-bottom:22px}
+  .head .logo{
+    width:34px;height:34px;border-radius:10px;display:grid;place-items:center;
+    background:linear-gradient(145deg,var(--accent),#2f5ee0);color:#fff;font-size:17px;
+    box-shadow:0 4px 14px -5px var(--accent);
+  }
+  .head h1{font-size:19px;font-weight:680;letter-spacing:.2px}
+  .head .sub{font-size:12px;color:var(--text3);margin-top:1px}
+  .head .spacer{flex:1}
+  .lgd{display:flex;gap:14px;font-size:11px;color:var(--text2);align-items:center}
+  .lgd i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+  .lgd .a{background:var(--accent)} .lgd .b{background:var(--ok)}
+  .lgd .c{background:var(--warn)} .lgd .d{background:var(--bad)}
+
+  /* 车道 */
+  .lane{display:grid;grid-template-columns:150px 1fr;gap:0;margin-bottom:0}
+  .lane-tag{
+    display:flex;align-items:flex-start;padding-top:12px;
+  }
+  .lane-tag .box{
+    font-size:11px;color:var(--text3);line-height:1.4;border-right:2px solid var(--border);
+    padding-right:12px;width:100%;text-align:right;
+  }
+  .lane-tag .box b{display:block;color:var(--text2);font-size:11.5px;font-weight:650;margin-bottom:2px}
+  .lane-body{padding:8px 0 8px 16px}
+
+  /* 节点 */
+  .row{display:flex;align-items:stretch;gap:0;flex-wrap:nowrap}
+  .node{
+    background:var(--surface);border:1px solid var(--border);border-radius:10px;
+    padding:9px 12px;min-width:0;flex:1;box-shadow:0 1px 2px rgba(16,24,40,.04);
+    display:flex;flex-direction:column;justify-content:center;
+  }
+  .node .n{font-size:10px;color:var(--text3);font-family:var(--mono);margin-bottom:2px}
+  .node .t{font-size:12.5px;font-weight:650;line-height:1.35}
+  .node .d{font-size:10.5px;color:var(--text3);margin-top:3px;line-height:1.4}
+  .node .d code{font-family:var(--mono);font-size:10px;background:var(--surface3);padding:0 4px;border-radius:3px}
+  .node.blue{border-color:rgba(59,108,246,.35);background:linear-gradient(180deg,#fff,#f7f9ff)}
+  .node.blue .n{color:var(--accent)}
+  .node.green{border-color:rgba(15,157,99,.35);background:linear-gradient(180deg,#fff,#f8fdfa)}
+  .node.green .n{color:var(--ok)}
+  .node.red{border-color:rgba(214,69,69,.35);background:linear-gradient(180deg,#fff,#fef9f9)}
+  .node.red .n{color:var(--bad)}
+  .node.amber{border-color:rgba(183,121,31,.35);background:linear-gradient(180deg,#fff,#fffcf5)}
+  .node.amber .n{color:var(--warn)}
+  .node.term{background:var(--accent);border-color:var(--accent);color:#fff}
+  .node.term .t{color:#fff}
+  .node.term .d{color:rgba(255,255,255,.75)}
+  .node.term-ok{background:var(--ok);border-color:var(--ok);color:#fff}
+  .node.term-ok .t{color:#fff}
+  .node.term-ok .d{color:rgba(255,255,255,.8)}
+  .node.term-bad{background:var(--bad);border-color:var(--bad);color:#fff}
+  .node.term-bad .t{color:#fff}
+  .node.term-bad .d{color:rgba(255,255,255,.82)}
+
+  /* 连接 */
+  .arw{display:flex;align-items:center;justify-content:center;width:34px;flex:none;position:relative}
+  .arw::after{
+    content:"";width:100%;height:2px;background:var(--border2);position:relative;
+  }
+  .arw::before{
+    content:"";position:absolute;right:4px;top:50%;transform:translateY(-50%);
+    border-left:8px solid var(--border2);border-top:5px solid transparent;border-bottom:5px solid transparent;
+    z-index:1;
+  }
+  .arw.blue::after{background:var(--accent)} .arw.blue::before{border-left-color:var(--accent)}
+  .arw.green::after{background:var(--ok)} .arw.green::before{border-left-color:var(--ok)}
+  .arw.red::after{background:var(--bad)} .arw.red::before{border-left-color:var(--bad)}
+  .arw.amber::after{background:var(--warn)} .arw.amber::before{border-left-color:var(--warn)}
+
+  /* 分支块 */
+  .branch{
+    border:1px dashed var(--border2);border-radius:11px;padding:10px 12px;margin-top:10px;
+    background:var(--surface2);
+  }
+  .branch.bad{border-color:rgba(214,69,69,.35);background:rgba(214,69,69,.035)}
+  .branch.good{border-color:rgba(15,157,99,.35);background:rgba(15,157,99,.035)}
+  .branch.amber{border-color:rgba(183,121,31,.35);background:rgba(183,121,31,.035)}
+  .branch .bh{
+    font-size:11px;font-weight:650;color:var(--text2);margin-bottom:8px;
+    display:flex;align-items:center;gap:7px;
+  }
+  .branch.bad .bh{color:var(--bad)} .branch.good .bh{color:var(--ok)} .branch.amber .bh{color:var(--warn)}
+  .branch .bh .q{
+    font-weight:500;color:var(--text3);font-size:10.5px;
+  }
+  .mini{display:flex;gap:8px;align-items:stretch}
+  .mini .node{padding:7px 10px}
+  .mini .arw{width:26px}
+
+  .divider{height:1px;background:var(--border);margin:6px 0 6px 150px}
+
+  /* 底部 */
+  .band{
+    margin-top:20px;background:var(--surface);border:1px solid var(--border);
+    border-radius:13px;padding:14px 16px;
+  }
+  .band h4{font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--text3);margin-bottom:11px}
+  .chips{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}
+  .chip{border:1px solid var(--border);border-radius:10px;padding:9px 11px;background:var(--surface2)}
+  .chip .t{font-size:12px;font-weight:650;margin-bottom:3px}
+  .chip .d{font-size:11px;color:var(--text3);line-height:1.45}
+  .chip .d code{font-family:var(--mono);font-size:10.5px;background:var(--surface3);padding:0 3px;border-radius:3px}
+</style>
+</head>
+<body>
+
+<div class="head">
+  <div class="logo">◈</div>
+  <div>
+    <h1>部署流水线 · 执行流程（面板极简路径）</h1>
+    <div class="sub">一次「发布」从点击到生效：本地构建 → 上传校验 → 备份解压 → 启动脚本</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="lgd">
+    <span><i class="a"></i>正常路径</span>
+    <span><i class="b"></i>成功终点</span>
+    <span><i class="c"></i>特殊 / 跳过</span>
+    <span><i class="d"></i>失败与还原</span>
+  </div>
+</div>
+
+<!-- ============ 车道 1：构建机 ============ -->
+<div class="lane">
+  <div class="lane-tag"><div class="box"><b>构建机</b>你的电脑<br>构建 + 打包</div></div>
+  <div class="lane-body">
+    <div class="row">
+      <div class="node blue">
+        <div class="n">STEP 1</div>
+        <div class="t">点击【发布】</div>
+        <div class="d">创建 Job，按项目加锁</div>
+      </div>
+      <div class="arw blue"></div>
+      <div class="node">
+        <div class="n">STEP 2</div>
+        <div class="t">执行构建命令</div>
+        <div class="d"><code>build_cmd</code> 在代码目录里跑</div>
+      </div>
+      <div class="arw blue"></div>
+      <div class="node">
+        <div class="n">STEP 3</div>
+        <div class="t">收集产物</div>
+        <div class="d">文件 / 目录 / glob；Tomcat 自动挑最新 war</div>
+      </div>
+      <div class="arw blue"></div>
+      <div class="node">
+        <div class="n">STEP 4</div>
+        <div class="t">确定性打包</div>
+        <div class="d">打成 <code>app/</code> + manifest；属主归零 · 固定 mtime</div>
+      </div>
+      <div class="arw blue"></div>
+      <div class="node blue">
+        <div class="n">STEP 5</div>
+        <div class="t">算指纹</div>
+        <div class="d">内容摘要 + 包 <code>sha256</code> + 版本号</div>
+      </div>
+    </div>
+
+    <div class="branch bad">
+      <div class="bh">✗ 任一环节失败 <span class="q">构建报错 / 产物不存在 / 打包失败</span></div>
+      <div class="mini">
+        <div class="node red" style="flex:2">
+          <div class="t">立即中止</div>
+          <div class="d">服务器上<b>什么都没发生</b>，旧版本继续跑 —— 最安全的一种失败</div>
+        </div>
+        <div class="arw red"></div>
+        <div class="node term-bad" style="flex:1">
+          <div class="t">任务失败</div>
+          <div class="d">日志显示退出码</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="divider"></div>
+
+<!-- ============ 车道 2：传输 ============ -->
+<div class="lane">
+  <div class="lane-tag"><div class="box"><b>传输</b>SSH 单通道<br>不拼命令串</div></div>
+  <div class="lane-body">
+    <div class="row">
+      <div class="node">
+        <div class="n">STEP 6</div>
+        <div class="t">上传到项目目录</div>
+        <div class="d"><code>ssh "cat &gt; ROOT/temp/x.tar.gz"</code></div>
+      </div>
+      <div class="arw blue"></div>
+      <div class="node blue">
+        <div class="n">STEP 7</div>
+        <div class="t">双端 sha256 比对</div>
+        <div class="d">本地 vs 服务器，抓截断 / 磁盘满 / 换包</div>
+      </div>
+      <div class="arw green"></div>
+      <div class="node">
+        <div class="n">STEP 8</div>
+        <div class="t">执行远端脚本</div>
+        <div class="d"><code>bash -s -- ROOT PKG ...</code></div>
+      </div>
+    </div>
+
+    <div class="branch bad">
+      <div class="bh">✗ 校验不一致 <span class="q">自动重试 3 次仍失败则放弃</span></div>
+      <div class="mini">
+        <div class="node amber" style="flex:1">
+          <div class="t">重试上传</div>
+          <div class="d">最多 3 次</div>
+        </div>
+        <div class="arw red"></div>
+        <div class="node red" style="flex:2">
+          <div class="t">拒绝进入下一步</div>
+          <div class="d"><b>不备份、不解压、不改 app</b>，服务器保持原样</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="divider"></div>
+
+<!-- ============ 车道 3：服务器 ============ -->
+<div class="lane">
+  <div class="lane-tag"><div class="box"><b>服务器</b>Linux / Git Bash<br>收 · 备 · 解 · 启</div></div>
+  <div class="lane-body">
+    <div class="row">
+      <div class="node">
+        <div class="n">STEP 9</div>
+        <div class="t">停旧服务（可选）</div>
+        <div class="d"><code>./program.sh stop</code>；必须在备份前执行</div>
+      </div>
+      <div class="arw blue"></div>
+      <div class="node blue">
+        <div class="n">STEP 10</div>
+        <div class="t">备份旧目录</div>
+        <div class="d"><code>mv app → bak/app/&lt;时间戳&gt;</code></div>
+      </div>
+      <div class="arw blue"></div>
+      <div class="node">
+        <div class="n">STEP 11</div>
+        <div class="t">解压新产物</div>
+        <div class="d"><code>temp/unpack.*</code> → <code>app/</code></div>
+      </div>
+      <div class="arw blue"></div>
+      <div class="node">
+        <div class="n">STEP 12</div>
+        <div class="t">补执行位</div>
+        <div class="d"><code>chmod +x</code> 启动脚本</div>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:10px">
+      <div class="node blue">
+        <div class="n">STEP 13</div>
+        <div class="t">执行启动脚本</div>
+        <div class="d"><code>./program.sh start</code> 或 <code>exec_start</code></div>
+      </div>
+      <div class="arw blue"></div>
+      <div class="node blue">
+        <div class="n">STEP 14</div>
+        <div class="t">清理 &amp; 记账</div>
+        <div class="d">保留最近 N 份备份 · 删临时包 · 写 history.jsonl</div>
+      </div>
+      <div class="arw green"></div>
+      <div class="node term-ok" style="flex:.9">
+        <div class="t">✓ 部署成功</div>
+        <div class="d">启动脚本退出码为 0</div>
+      </div>
+    </div>
+
+    <!-- Tomcat 特殊分支 -->
+    <div class="branch amber">
+      <div class="bh">◆ Tomcat 模式额外一步 <span class="q">deploy_mode=tomcat，war 不能靠软链生效</span></div>
+      <div class="mini">
+        <div class="node amber" style="flex:1.1">
+          <div class="t">备份旧 war</div>
+          <div class="d"><code>webapps/*.war → bak/war/&lt;ts&gt;</code></div>
+        </div>
+        <div class="arw amber"></div>
+        <div class="node amber" style="flex:1.1">
+          <div class="t">替换 webapps</div>
+          <div class="d">删同名解包目录 → 原子替换 war</div>
+        </div>
+        <div class="arw amber"></div>
+        <div class="node amber" style="flex:1.2">
+          <div class="t">重启 Tomcat</div>
+          <div class="d"><code>sh ROOT/bin/tc-restart.sh</code></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 失败分支 -->
+    <div class="branch bad">
+      <div class="bh">✗ 启动脚本失败（service 模式） <span class="q">发布失败但旧版本文件还在备份里</span></div>
+      <div class="mini">
+        <div class="node red" style="flex:1">
+          <div class="t">删除新 app</div>
+          <div class="d">丢弃刚解压的版本</div>
+        </div>
+        <div class="arw red"></div>
+        <div class="node red" style="flex:1.2">
+          <div class="t">还原 bak/app</div>
+          <div class="d"><code>mv bak/app/&lt;ts&gt; → app</code></div>
+        </div>
+        <div class="arw red"></div>
+        <div class="node term-bad" style="flex:1.2">
+          <div class="t">任务失败</div>
+          <div class="d">旧进程可能已停；重新发布或手动「执行脚本」</div>
+        </div>
+      </div>
+      <div style="margin-top:8px;font-size:11px;color:var(--text3);line-height:1.5">
+        首次部署没有旧备份：启动脚本失败后 <code>app/</code> 为空，需要修好配置后重新发布。
+      </div>
+    </div>
+
+    <div class="branch good">
+      <div class="bh">◎ 面板路径的边界</div>
+      <div class="mini">
+        <div class="node amber" style="flex:1">
+          <div class="t">没有 systemd / 健康检查门禁</div>
+          <div class="d">发布是否成功 = 启动脚本退出码；应用是否真的健康要自己看日志或探针</div>
+        </div>
+        <div class="node amber" style="flex:1">
+          <div class="t">不迁移数据</div>
+          <div class="d">每次整目录替换 app/；数据库 / uploads 要放 app 之外或外部服务</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 底部 ============ -->
+<div class="band">
+  <h4>关键保障点</h4>
+  <div class="chips">
+    <div class="chip">
+      <div class="t">① 失败越早，代价越小</div>
+      <div class="d">构建失败 → 不传输；sha 失败 → 不改服务器；启动失败 → 还原上一版。</div>
+    </div>
+    <div class="chip">
+      <div class="t">② 先备份，再覆盖</div>
+      <div class="d">旧 <code>app/</code> 先移进 <code>bak/app/&lt;ts&gt;</code>，新版本才落地。</div>
+    </div>
+    <div class="chip">
+      <div class="t">③ 回滚 = 换回备份目录</div>
+      <div class="d">按时间戳把 <code>bak/app/&lt;ts&gt;</code> 换回 <code>app/</code>，不重新构建、不重新传输。</div>
+    </div>
+    <div class="chip">
+      <div class="t">④ 状态可回读</div>
+      <div class="d">面板状态查询看服务器上的 <code>app/</code>、<code>bak/</code> 和 manifest，不复述记忆。</div>
+    </div>
+    <div class="chip">
+      <div class="t">⑤ 面板重启不丢数据</div>
+      <div class="d">项目在 <code>projects.json</code>，历史在 <code>data/history.jsonl</code>，包在 <code>data/pkg/</code>。</div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

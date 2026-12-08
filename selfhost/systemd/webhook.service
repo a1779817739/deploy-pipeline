@@ -1,0 +1,29 @@
+[Unit]
+Description=Deploy webhook receiver (@APP_NAME@)
+Documentation=file:@APP_ROOT@/deploy.conf
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@DEPLOY_USER@
+Group=@DEPLOY_USER@
+WorkingDirectory=@APP_ROOT@
+EnvironmentFile=-@APP_ROOT@/deploy.conf
+
+# Python 标准库实现，无需虚拟环境
+ExecStart=/usr/bin/env python3 @APP_ROOT@/bin/webhook-server.py
+
+Restart=on-failure
+RestartSec=5
+
+# 加固：webhook 只需要读配置、写 .state、执行构建
+NoNewPrivileges=false
+PrivateTmp=false
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=@APP_NAME@-webhook
+
+[Install]
+WantedBy=multi-user.target

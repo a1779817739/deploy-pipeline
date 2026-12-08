@@ -1,0 +1,99 @@
+{
+  "server": {
+    "bind": "127.0.0.1",
+    "port": 8770,
+    "token": ""
+  },
+  "paths": {
+    "data_dir": "./data"
+  },
+  "defaults": {
+    "ssh_user": "root",
+    "ssh_port": 22,
+    "ssh_key": "~/.ssh/deploy_key",
+    "remote_base": "/opt/apps",
+    "deploy_user": "deployer",
+    "keep_releases": 5,
+    "health_retries": 30,
+    "health_interval": 2
+  },
+  "ssh_keys": [
+    {
+      "id": "prod-key",
+      "name": "生产机密钥",
+      "path": "~/.ssh/deploy_key_prod",
+      "user": "root",
+      "port": 22,
+      "note": "华东区，运维共用"
+    },
+    {
+      "id": "test-key",
+      "name": "测试机密钥",
+      "path": "~/.ssh/deploy_key_test",
+      "user": "root",
+      "port": 22,
+      "note": "内网测试环境",
+      "test_host": "10.0.2.11"
+    }
+  ],
+  "projects": [
+    {
+      "id": "order-service",
+      "name": "订单服务（jar + program.sh）",
+      "transport": "ssh",
+      "deploy_mode": "service",
+      "workdir": "D:/work/order-service",
+      "artifact": "target",
+      "service_script": "program.sh",
+      "exec": [
+        "program.sh"
+      ],
+      "remote_root": "/opt/apps/order-service",
+      "hosts": [
+        "10.0.2.11"
+      ],
+      "ssh_key_ref": "prod-key",
+      "keep_releases": 3
+    },
+    {
+      "id": "web-portal",
+      "name": "前端门户",
+      "transport": "ssh",
+      "deploy_mode": "service",
+      "workdir": "D:/work/web-portal",
+      "build_cmd": "npm ci && npm run build",
+      "artifact": "dist",
+      "service_script": "run.sh",
+      "service_start": "start",
+      "service_stop": "stop",
+      "remote_root": "/opt/apps/web-portal",
+      "hosts": [
+        "10.0.2.11"
+      ],
+      "ssh_key_ref": "test-key",
+      "keep_releases": 3
+    },
+    {
+      "id": "video3g",
+      "name": "video3G（war → Tomcat）",
+      "transport": "ssh",
+      "deploy_mode": "tomcat",
+      "workdir": "D:/work/video3g",
+      "artifact": "target",
+      "tomcat_home": "/root/soft/apache-tomcat-9.0.86-end",
+      "deploy_as": "ROOT.war",
+      "remote_root": "/root/soft/apache-tomcat-9.0.86-end/deploy",
+      "hosts": [
+        "10.0.2.12"
+      ],
+      "ssh_key_ref": "prod-key",
+      "keep_releases": 3
+    }
+  ],
+  "build": {
+    "java_home": "C:/Program Files/Zulu/zulu-21",
+    "maven_home": "",
+    "mvn_cmd": "mvn",
+    "default_build_cmd": "mvn -B -DskipTests package"
+  }
+}

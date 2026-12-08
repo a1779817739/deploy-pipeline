@@ -1,0 +1,114 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 只演练（上传 + 解压校验，不切换不重启）
+        type: boolean
+        default: false
+
+# 同一分支串行部署，避免两次 push 抢同一台服务器
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP_NAME: app
+  ARTIFACT_PATH: target/app.jar          # ← 改成你的产物
+  BUILD_CMD: "mvn -B -DskipTests package" # ← 改成你的构建命令
+  APP_ROOT: /opt/app
+  SERVICE_NAME: app
+  OUT_DIR: dist-pkg
+
+jobs:
+  # 1) 构建 + 打包
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装运行时
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      # Node 项目改成：
+      # - uses: actions/setup-node@v4
+      #   with: { node-version: "20", cache: npm }
+
+      - name: 构建并打包
+        id: pkg
+        run: bash ci/build.sh
+
+      - name: 上传产物（供部署 job 使用，也便于事后取证）
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-package
+          path: dist-pkg/*.tar.gz
+          retention-days: 14
+
+      - name: 产物摘要
+        run: |
+          echo "### 构建产物" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          ls -lh dist-pkg/*.tar.gz >> "$GITHUB_STEP_SUMMARY"
+          sha256sum dist-pkg/*.tar.gz >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+  # 2) 部署到服务器
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.APP_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-package
+          path: dist-pkg
+
+      - name: 准备 SSH 密钥
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          # 预置 host key：生产环境强烈建议用 secrets.SSH_KNOWN_HOSTS 固定指纹
+          if [[ -n "${{ secrets.SSH_KNOWN_HOSTS }}" ]]; then
+            printf '%s\n' "${{ secrets.SSH_KNOWN_HOSTS }}" >> ~/.ssh/known_hosts
+            echo "STRICT_HOST_KEY=yes" >> "$GITHUB_ENV"
+            echo "SSH_KNOWN_HOSTS=$HOME/.ssh/known_hosts" >> "$GITHUB_ENV"
+          fi
+
+      - name: 上传并部署
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+          SSH_USER: ${{ secrets.SSH_USER || 'deployer' }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: bash ci/remote-deploy.sh
+
+      - name: 部署摘要
+        if: always()
+        run: |
+          echo "### 部署结果" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 项 | 值 |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| commit | \`${{ github.sha }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 分支 | \`${{ github.ref_name }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 触发人 | @${{ github.actor }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 演练 | ${{ inputs.dry_run || false }} |" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,36 @@
+[Unit]
+Description=@APP_NAME@ (deployed via CI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@DEPLOY_USER@
+Group=@DEPLOY_USER@
+# 从 current 软链启动：切换/回滚版本只需改软链，无需改本文件
+# 发布目录结构：current/app/ 下就是构建产物
+WorkingDirectory=@APP_ROOT@/current/app
+
+# ==== 按产物类型改这一行 ====
+# Java:     ExecStart=/usr/bin/java -jar @APP_ROOT@/current/app/@APP_NAME@.jar
+# Node:     ExecStart=/usr/bin/node @APP_ROOT@/current/app/server.js
+# 二进制:   ExecStart=@APP_ROOT@/current/app/@APP_NAME@
+ExecStart=@APP_ROOT@/current/app/@APP_NAME@
+
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=120
+TimeoutStopSec=30
+KillSignal=SIGTERM
+SuccessExitStatus=143
+
+# 基础加固；服务要写 shared/ 之外的目录时按需放宽
+NoNewPrivileges=true
+PrivateTmp=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=@APP_NAME@
+
+[Install]
+WantedBy=multi-user.target

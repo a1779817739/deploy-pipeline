@@ -1,0 +1,558 @@
+# 部署面板（Web 管理多个项目）
+
+一个网页，管 N 个项目：**点一下「发布」 = 本地构建 → 打包 → 上传 → 备份旧目录 → 解压 → 执行启动脚本**。
+
+服务器端**只做三件事**：接收包、备份旧目录、解压并执行你的脚本。
+**不装 systemd、不写 sudoers、不写任何环境变量文件、不建部署用户。**
+
+```
+┌──────────────┐    HTTP     ┌──────────────┐   bash    ┌────────────────┐   ssh   ┌────────────────────────┐
+│   浏览器      │ ──────────► │  panel.py    │ ────────► │ 本地构建机       │ ──────► │ 目标服务器              │
+│  项目卡片/日志 │ ◄────────── │  (stdlib)    │           │ 你配置的构建命令 │         │ 备份 → 解压 → 执行脚本  │
+└──────────────┘    SSE      └──────────────┘           └────────────────┘         └────────────────────────┘
+```
+
+## SSH 密钥库（登记一次，多项目复用）
+
+点右上角 **🔑 密钥** 打开密钥库。适合「多台服务器用不同密钥」或「一个密钥部署多个项目」的场景。
+
+每条密钥记录这些字段：
+
+| 字段 | 说明 |
+| --- | --- |
+| 密钥 ID `*` | 小写字母/数字/下划线，如 `prod-key`；项目里靠它引用 |
+| 别名 | 给人看的名字，如「生产机密钥」 |
+| 私钥路径 `*` | **绝对路径**，支持 `~`，如 `~/.ssh/deploy_key_prod` |
+| 默认 SSH 用户 | 引用此密钥的项目默认用它（项目自己填了则以项目为准） |
+| 默认端口 | 同上 |
+| 备注 | 如「华东区，运维共用」 |
+| 测试主机 | 可选，填过一次会随密钥保存；之后点「测试」直接用，不用再输 IP |
+
+**只在面板里登记路径，不保存私钥内容**，私钥始终留在你本机磁盘上。
+
+### 密钥存在哪
+
+面板生成的密钥放在**仓库内**的 `.ssh-deploy/`：
+
+```
+deploy-pipeline/
+└── .ssh-deploy/
+    ├── deploy_key        ← 私钥（已在 .gitignore，不会被提交）
+    └── deploy_key.pub    ← 公钥
+```
+
+这跟仓库既有约定一致（`install-deploy-key.ps1`、`docs/ssh-key-setup.md` 用的就是它），
+**不会写到 `~/.ssh` 污染你的个人密钥**。
+
+如果 `.ssh-deploy/deploy_key` 已存在，面板启动时会自动登记为 `repo-deploy`，
+不用手工添加。你手工登记的密钥同时保留。
+
+列表里每条会显示：
+
+- **可用性徽标**：`可用` / `缺少 .pub` / `私钥缺失`
+- **公钥指纹**：`SHA256:...`，与 `ssh-keygen -lf` 一致，可用来核对是不是同一把钥匙
+- **引用统计**：被哪几个项目使用，方便判断能不能删
+
+四个操作：
+
+| 操作 | 行为 |
+| --- | --- |
+| **编辑** | 改别名/路径/用户/端口；ID 不可改 |
+| **公钥** | 查看并一键复制公钥，同时给出可直接粘到服务器执行的命令 |
+| **测试** | 优先用密钥里保存的「测试主机」试连一次（`BatchMode`，不会挂住）；没填过才询问，并会记住这次填的主机 |
+| **删除** | 只从面板移除登记，**不删磁盘上的文件**；若仍被项目引用会拒绝（409），先改项目 |
+
+列表顶部还有 **「＋ 生成新密钥」**：面板在仓库的 `.ssh-deploy/` 下直接生成一对
+空口令密钥并自动登记，省掉手动跑 `ssh-keygen`。
+
+### 完整流程（面板内自带教程）
+
+密钥库弹窗底部有「完整流程教程」，6 个可折叠步骤，每步都标注执行位置
+（<span>本机</span> / <span>服务器</span>）：
+
+1. **准备密钥**（本机）—— 面板生成，或登记已有私钥
+2. **装公钥到服务器**（服务器）—— 复制公钥 → `authorized_keys`，或本机 `ssh-copy-id`
+3. **验证免密**（本机）—— `ssh -i 密钥 root@IP 'echo ok'`，或面板「测试」
+4. **新建项目并引用密钥**（本机）
+5. **发布**（本机→服务器）—— 服务器上只有 `temp/` `bak/` `app/` 三个目录
+6. **排查顺序** —— 连不上 / 传不上 / 启动失败 / 私钥缺失各自怎么查
+
+关键约束：密钥**必须没有口令**。面板用 `BatchMode=yes`，带口令的密钥无法自动解锁。
+
+在项目配置的「服务器凭据」里，用**「使用密钥库中的密钥」**下拉选一条即可复用。
+选了之后，密钥库里的用户/端口会覆盖项目里的手填值。
+
+## 服务器上到底发生了什么
+
+**所有操作都在你配置的 `remote_root` 里完成，不碰 `/tmp` 或任何外部目录。**
+
+以 `remote_root = /opt/myapp`、启动命令 `start.sh start` 为例：
+
+```
+/opt/myapp/
+├── temp/                     上传的包 + 解压暂存（用完自动清理）
+│   └── myapp-<版本>.tar.gz
+├── bak/                      历史备份，按 keep_releases 自动清理
+│   └── 20261205-103006/
+└── app/                      当前版本产物 ← 启动命令在这里执行
+    ├── myapp.jar
+    └── start.sh
+```
+
+一次发布只做：
+
+```bash
+scp 包 → /opt/myapp/temp/
+mkdir -p /opt/myapp/app
+mv /opt/myapp/app /opt/myapp/bak/<时间戳>   # 有旧版本才备份
+解压到 /opt/myapp/temp/unpack.*  → 移入 app/
+cd /opt/myapp/app && sh start.sh start      # 失败则自动还原备份
+按 health_method 探一次健康                  # 不健康 → 回滚到上一版 + 重启 + 本次发布算失败
+rm -rf temp/unpack.*，删掉临时包
+```
+
+备份只保留最近 `keep_releases` 个（默认 5）。
+
+## 为什么是这个结构
+
+| 选择 | 原因 |
+| --- | --- |
+| Python 标准库，零依赖 | 不用 `pip install`，拷过去 `python panel.py` 就能跑 |
+| 构建在面板所在的机器 | 服务器不需要源码、编译器、git |
+| 服务器只做备份/解压/执行脚本 | 不需要 root、不需要初始化、不需要动系统配置 |
+| 版本 = `北京时间戳-标识` | 就算没有 git，也能回答"线上是哪一份产物" |
+| 日志走 SSE | 构建几分钟，能实时看到，不用刷新 |
+
+## 三步跑起来
+
+### 1) 启动面板
+
+```bash
+cd deploy-pipeline/panel
+cp projects.example.json projects.json     # 或者留空，用页面里的「新建项目」
+python panel.py
+# → http://127.0.0.1:8770
+```
+
+Windows 上如果有 Git Bash，`local` 模式的脚本也能跑；`ssh` 模式需要 OpenSSH 客户端（Win10+ 默认有）。
+面板会在本机候选里挑**版本更新的那份** ssh（Windows 上通常是 Git 自带的 `ssh.exe` 10.x），
+因为系统自带的 8.1p1 有个坑：设了 `ConnectTimeout` 会一直等到超时才返回，每次 SSH 白等十几秒。
+想固定用某个客户端就设 `PANEL_SSH=<ssh 可执行文件路径>`。
+
+### 2) 新建项目
+
+页面右上角「新建项目」，填这几项就能用：
+
+| 字段 | 例子 | 说明 |
+| --- | --- | --- |
+| 项目 ID | `order-service` | 小写字母开头；用作部署目录名 |
+| 本地代码目录 | `D:\work\order-service` | 构建命令在这里执行 |
+| 构建命令 | `mvn -B -DskipTests package` | 留空 = 产物已存在，跳过构建；用启动脚本时需把 jar 和 `program.sh` 一起放进产物目录 |
+| 构建产物路径 | `dist` | 目录：里面同时放 jar 和启动脚本；也可写具体文件或 `target/*.jar` |
+| 启动方式 | 启动脚本 `program.sh`（推荐） | 部署前 `stop`、解压后 `start`；也可在高级选项填启动命令 `exec_start` |
+| 目标服务器 | `10.0.2.11` | 多个用逗号分隔 |
+| 远端部署目录 | `/opt/apps/order-service` | 留空用 `remote_base/项目ID` |
+
+> 用启动脚本时，`program.sh` 必须和 jar 一起放进 `artifact` 目录（例如 `dist/`）；
+> 如果 `artifact` 只指向 `target/*.jar`，脚本不会自动进包，请改用「启动命令」`exec_start`。
+>
+> **本项目约定：启动脚本只放服务器部署根目录**（如 `/root/soft/xxljob/program.sh`），不打进产物包。
+> 这类项目一律用「启动命令」（`service_script` 留空），例如：
+>
+> ```
+> cd {root} && ./program.sh stop && sleep 8 \
+>   && if ls {root}/app/*.jar >/dev/null 2>&1; then cp -f {root}/app/*.jar {root}/; fi \
+>   && ./program.sh start
+> ```
+
+### 3) 点「发布」
+
+**没有「初始化服务器」这一步。** 只要目标机满足：
+
+- 能 SSH 登录（有写目标目录的权限）
+- 有 `bash` / `tar` / `mktemp`
+
+就够了。第一次发布、回滚、执行脚本都可以直接用。
+
+## 启动方式（三选一，越往后越省事）
+
+### 1) 启动脚本（推荐，jar / Node / Go 都适用）
+
+> ⚠️ 这一节的脚本是在 **`{root}/app`**（产物目录）里执行的，所以 `program.sh` 必须随包打进去。
+> 本项目的脚本约定只放**部署根目录**，这种情况请跳过本节，用下面的「启动命令」。
+
+只填**脚本名**，面板自动拼命令：
+
+| 你填 | 面板自动执行 |
+| --- | --- |
+| 启动脚本 `program.sh` | 部署前 `./program.sh stop`，解压后 `./program.sh start` |
+| 启动动作 `start` / 停止动作 `stop` | 可改，如 `up` / `down` |
+| 停止动作填 `none` | 部署前不执行停止（脚本只有 start 时用） |
+
+部署日志会逐步显示：
+
+```
+  停止旧服务：./program.sh stop
+  备份：.../deploy/bak/app/20261207-141823
+  解压完成：.../deploy/app
+  已补执行位：program.sh
+  执行：./program.sh start
+```
+
+> 面板会自动给脚本补 `chmod +x`，所以打包时执行位丢了也不影响。
+
+### 2) 启动命令（不想用脚本时）
+
+在「高级选项」里填 `exec_start`，比如 `sh bin/startup.sh`。
+**填了「启动脚本」时本项被忽略。**
+
+### 3) Tomcat（全自动）
+
+选 `deploy_mode = tomcat` 后启动命令由面板管理，**不用填任何启动配置**。
+
+## 健康检查（发布后门禁 + 页面健康状态）
+
+发布成功不再只看"启动脚本退出码 0"——进程能起来、脚本能返回 0，并不代表服务真的可用
+（端口没监听、健康接口 500、jar 起来又秒退都很常见）。现在发布/重启之后会按项目配置探一次：
+
+| `health_method` | 判定 | 适合 |
+| --- | --- | --- |
+| `http` | 轮询 `health_url`，返回 2xx / 3xx 算健康 | 真有 `/health` 接口的 web 服务 |
+| `cmd` | 在服务器 `app/` 里执行 `health_cmd`，退出码 0 算健康 | **非 web 项目最通用**（worker、jar、二进制） |
+| `port` | TCP 连 `health_port`（留空用项目的 `port`） | 只关心端口活着的服务 |
+| `process` | `pgrep -f health_process` 能匹配到进程 | 没端口、只跑后台循环的进程 |
+
+- `health_retries` / `health_interval`：最多探几次、每次间隔几秒（默认 30 × 2s）。
+- `health_gate`（默认开）：探不过就**自动回滚到上一个版本并重启**，这次发布以失败结束
+  （日志里会写明建议人工确认）；关掉后只把结果写进日志，发布仍按启动脚本退出码算成功。
+- 项目卡片上会显示 `健康 / 不健康 / 未配健康检查`，悬停能看到最近一次的原因和时间。
+  页面走 `GET /api/projects/<id>/health`（单次探测，结果在内存里缓存十几秒）。
+- **什么都没填 = 不检查**，行为和以前完全一样。
+
+非 web 项目两种写法（二选一）：
+
+```jsonc
+{ "health_method": "cmd",     "health_cmd": "pgrep -f statistic-jar-with-dependencies.jar" }
+{ "health_method": "process", "health_process": "statistic-jar-with-dependencies.jar" }
+```
+
+> `cmd` 方式会把命令写进 `temp/.health.<pid>` 再执行，而不是 `sh -c "<命令>"`：
+> 否则执行它的 shell 命令行里也带着关键字，`pgrep -f xxx` 会匹配到 shell 自己，永远"健康"。
+
+## 构建环境（全局设置 + 项目覆盖）
+
+点右上角 **🔧 构建**，只需配一次：
+
+| 字段 | 说明 |
+| --- | --- |
+| **JDK 目录** | 作为 `JAVA_HOME` 传给构建命令 |
+| **Maven 目录** | 它的 `bin` 会加进 `PATH`；留空用系统 PATH 里的 mvn |
+| Maven 可执行名 | 一般就是 `mvn` |
+| **默认构建命令** | 项目没填构建命令时用它，如 `mvn -B -DskipTests package` |
+
+点「检测环境」会实际跑一次 `java -version` / `mvn -v`，直接告诉你配得对不对：
+
+```
+Java：✅ openjdk version "21.0.9" 2025-10-21 LTS
+Maven：❌ 系统找不到指定的文件
+```
+
+**单个项目需要特殊版本**时，在项目「高级选项」里填 `JDK 目录` / `Maven 目录` 覆盖即可，留空则继承全局。
+
+**构建命令优先级：**
+
+```
+项目 build_cmd  →  全局默认构建命令  →  都不填 = 跳过构建（直接用已有产物）
+```
+
+另外，如果命令里是 `mvn` 但本机没有 mvn、而项目里有 `./mvnw`，面板会**自动改用 `./mvnw`**。
+
+## 界面
+
+前端使用 **React 19 + TypeScript + Vite + Tailwind CSS 4 + Radix UI** 构建，源码位于
+[`frontend/`](frontend/)，构建结果直接输出到 [`static/`](static/)，Python 后端无需安装 Node.js 即可运行。
+
+界面采用**侧边导航 + 独立页面**的控制台结构：
+
+- **项目概览**：状态指标、项目搜索/筛选、卡片与列表两种视图、拖拽排序、发布/演练/回滚；
+- **最近活动**：独立时间线，支持按项目/动作筛选，点击记录查看构建详情；
+- **构建环境**：全局 JDK、Maven 与默认构建命令配置及环境探测；
+- **SSH 密钥库**：密钥登记、生成、测试、公钥查看与完整教程；
+- **项目配置弹窗**：基础 / 构建 / 服务器 / 高级四个标签页，保留 Tomcat 联动与路径推导；
+- **实时日志抽屉**：SSE 流式输出，支持跟随、清空、中止和高度调整；
+- **命令面板**：`Ctrl / Cmd + K` 搜索项目或执行常用操作。
+
+默认浅色主题，支持深色切换；主题、视图和项目顺序保存在本机浏览器。所有弹窗使用 Radix Dialog，
+具备焦点陷阱、Esc 关闭、焦点恢复和移动端适配。
+
+![项目列表（深色）](docs/screenshot-dark.png)
+
+![项目列表（浅色）](docs/screenshot-main.png)
+
+### 最近活动与历史版本
+
+「最近活动」页面按时间倒序列出所有项目的发布 / 回滚记录，**点任意一条**就打开「构建详情」：
+
+| 详情里有什么 | 说明 |
+| --- | --- |
+| 时间 / 版本号 / 提交 / sha256 | 版本号形如 `20261207-041245-4dd1d8d`（**北京时间**），可一键复制 |
+| 主机 / 部署目录 | 这次部署打到了哪台机器、哪个远端目录 |
+| 产物包与大小 | 从 `data/pkg/` 实际读取；包已被删掉会明确写「已清理」 |
+| 回滚版本 | 回滚记录显示实际恢复到哪个版本（从备份里的 `.deploy-manifest.json` 读取），并附备份时间戳 |
+| 用时 / 作业 ID | 方便对照实时日志 |
+
+**版本号规则**：`<北京时间 YYYYMMDD-HHMMSS>-<7 位标识>`，例如 `20261208-102028-5f614a5`。
+
+- 时间是**打包时刻的北京时间**（UTC+8 固定偏移，跟跑面板的机器时区无关）。
+- 后 7 位：代码目录有 git 就取 `HEAD` 的前 7 位（完整值见 manifest 的 `git_commit`），
+  没有 git 就用产物内容摘要 sha256 的前 7 位（`content_sha`）。
+- 同一份代码重复打包会得到不同版本号（打包时刻不同）；判断"内容是否一样"看 `content_sha`。
+- 备份目录 `bak/app/<时间戳>` 用的是**服务器本地时间**（远端 `date` 生成），和版本号不是同一个时钟。
+
+> 早期版本的回滚只记了 `previous`，没有版本号。面板会按「发布压栈 / 回滚弹栈」回放历史，
+> 推算出当时恢复的版本，并在界面上标 **推断**；新发布的包会把
+> `.deploy-manifest.json` 一起放进 `app/`，之后回滚就能直接读出准确版本。
+
+**项目卡片**上是项目维度的完整历史：卡片副标题里的 `历史版本 N` 点开就是这个项目的版本列表
+（按项目过滤，不受「最近活动」只显示 20 条的限制），列表里再点一行继续看详情，
+支持「刷新」和「复制版本号」。`⋯` 菜单里也有「历史版本」入口。
+
+> 原来的「查看历史」已改名为 **「服务器备份」**：它连服务器列 `bak/` 与部署目录结构，
+> 是"服务器上现在有什么"；「历史版本」读的是面板本地的发布记录，是"都发过什么"。
+
+## 每个按钮做什么
+
+| 按钮 | 行为 |
+| --- | --- |
+| **发布**（主按钮） | 构建 → 打包 → 上传（校验 sha256）→ 备份旧目录 → 解压 → 执行启动命令（失败自动还原）→ 健康检查（不过则自动回滚） |
+| **演练** | 只上传解包检查，**不改动 app/、不备份、不执行脚本、不探健康** |
+| **回滚** | 把 `bak/` 里最近的一份换回 `app/`；弹窗里填时间戳可回到指定备份 |
+| 卡片 · `历史版本 N` | 打开该项目的发布记录列表（版本 / 提交 / 主机 / 包大小），点一行看构建详情（含「查看日志」） |
+| 卡片 · 健康徽标 | `健康 / 不健康 / 未配健康检查`，悬停看最近一次的原因与时间 |
+| `⋯` → 检查健康 | 立刻探一次（不受缓存影响），结果用 toast 和徽标同时体现 |
+| `⋯` → 执行脚本 | 在部署目录里再跑一次启动命令，跑完顺带探一次健康（不健康则本次操作算失败） |
+| `⋯` → 历史版本 | 同卡片上的 `历史版本 N`，面板本地记录，不用连服务器 |
+| `⋯` → 服务器备份 | 连服务器列出部署目录内容 + `bak/` 里所有备份时间戳 |
+| `⋯` → 仅打包 | 只构建打包，不传输 |
+| `⋯` → 配置 | 改项目参数；保存即刻生效 |
+
+## 配置字段（projects.json）
+
+```jsonc
+{
+  "server": { "bind": "127.0.0.1", "port": 8770, "token": "" },  // token 非空则需要校验
+  "paths": { "data_dir": "./data" },   // 打包产物、历史记录
+  "defaults": {                        // 所有项目共用的默认值
+    "ssh_user": "root",
+    "ssh_port": 22,
+    "ssh_key": "~/.ssh/deploy_key",
+    "remote_base": "/opt/apps",
+    "keep_releases": 5
+  },
+  "ssh_keys": [                        // 密钥库：登记一次，多项目复用
+    { "id": "prod-key", "name": "生产机", "path": "~/.ssh/deploy_key_prod",
+      "user": "root", "port": 22, "note": "华东区" }
+  ],
+  "projects": [ /* 见 projects.example.json */ ]
+}
+```
+
+单项目可覆盖：`transport`、`hosts`、`remote_root`、`ssh_*`、`ssh_key_ref`、`keep_releases`、`exec`、`exec_start`、`env`、`shell`、`deploy_mode`，
+以及健康检查相关的 `health_method` / `health_url` / `health_cmd` / `health_port` / `health_process` / `health_retries` / `health_interval` / `health_gate`。
+
+`ssh_key_ref` 指向 `ssh_keys` 里的 `id`；填了它，密钥库里的 `user` / `port` 优先于项目手填值。
+
+### 历史记录（哪里来的、怎么查）
+
+每次发布 / 回滚都会往 `data/history.jsonl` 追加一行 JSON：时间、项目、动作、版本号、提交、
+sha256、主机，以及作业 ID、耗时、产物包名与大小、回滚目标。**发布失败不入账**，
+所以列表里看到的都是真的落过盘的版本。
+
+- 每次发布的包会在 `app/.deploy-manifest.json` 里带一份版本清单，部署后它跟着 app 一起被备份；
+  回滚时从这个文件读出「实际恢复的是哪一版」，写进历史记录。
+- 老记录（没有 manifest、只写了 `previous`）由 `infer_rollback_versions()` 按发布/回滚顺序回放补齐，
+  返回值里带 `version_inferred=true`，前端显示「推断」。
+
+```bash
+GET /api/history                             # 最近 100 条 + counts
+GET /api/history?project=video3g&limit=200   # 按项目过滤（卡片上的「历史版本 N」用它）
+GET /api/logs?project=video3g&limit=50       # 最近的作业日志列表（含 state / 行数 / 大小）
+GET /api/logs/<作业 id>                       # 单次作业的完整输出（>1MB 只回尾部，truncated=true）
+```
+
+返回 `{"items": [...], "total": N, "counts": {"video3g": 10}}`：`total` 是过滤后的总条数
+（不受 `limit` 截断），`counts` 供卡片显示每个项目的记录数。
+
+记录里的产物包信息在读取时回填：只要 `data/pkg/<项目>-<版本>.tar.gz` 还在，就能看到大小；
+磁盘上已经没有这个包时 `pkg_exists=false`，详情里显示「已清理」。
+
+### 数据持久化与备份（重启面板会怎样）
+
+| 数据 | 存在哪 | 重启面板后 |
+|---|---|---|
+| 项目配置、全局构建设置、SSH 密钥登记、每个项目最近一次部署 | `panel/projects.json` | **还在**（保存时先写 `.tmp` 再 `os.replace`，原子替换） |
+| 发布 / 回滚历史 | `panel/data/history.jsonl` | **还在**（只追加，不重写旧记录） |
+| 构建产物包 | `panel/data/pkg/*.tar.gz` | **还在**（可以手动清理；历史详情会显示「已清理」） |
+| **作业输出（构建/部署全过程）** | `panel/data/logs/<作业 id>.log` + `.json` | **还在**，历史详情里点「查看日志」还能看 |
+| 运行中的作业、排队状态、SSE 推送 | 内存里的 `JOBS` | **丢失**；面板重启会中断正在跑的发布 |
+
+要点：
+
+- 重启面板只是重新执行 `load_config()`，从 `projects.json` 重新读项目；数据目录固定解析到 `panel/data/`（相对于 `projects.json`）。
+- **发布失败不会写历史**：`record_history()` 只在发布成功或回滚成功后调用，所以历史里看到的都是真正落过盘的版本。
+- `projects.json` 和 `data/` 都在仓库 `.gitignore` 里：**本机重启保留，换机器 / 重新 clone 不保留**。
+  迁移面板时备份 `panel/projects.json`、`panel/data/` 和 `.ssh-deploy/`。
+- 服务器上的 `app/`、`bak/app/<时间戳>/`、`bak/war/<时间戳>/` 是另一份状态，重启面板不影响它们；
+  面板重启后正在跑的作业会中断，但**已经产生的输出仍然留在 `data/logs/` 里**，历史详情照样能翻。
+
+### 作业日志（构建/部署全过程）
+
+每次点发布、演练、仅打包、回滚、执行脚本，面板都会把这次作业的完整输出写一份到磁盘：
+
+```
+panel/data/logs/
+├── order-service-1796697353-1.log    完整输出，每行前缀 [HH:MM:SS]（北京时间）
+└── order-service-1796697353-1.json   元信息：项目 / 动作 / 状态 / 退出码 / 起止时间 / 行数 / 大小
+```
+
+- **哪里看**：「最近活动」→ 点一条记录 → 构建详情 → **查看日志**；也可以直接读文件，或走
+  `GET /api/logs?project=<项目>`（列表）和 `GET /api/logs/<作业 id>`（全文，单次最多回 1 MB，超出只给尾部）。
+- **保留策略**：最近 200 个作业（`LOG_KEEP`），超出按文件时间淘汰；单个日志超过 4 MB 停止追加并注明。
+- **落盘失败不影响发布**：磁盘满/权限不对时面板只在日志里少一份文件，发布流程照常跑。
+- 作业 id 就是历史记录里的「作业 ID」，形如 `<项目>-<epoch 秒>-<序号>`，可以对上号。
+
+### 部署 war 到外部 Tomcat
+
+把「部署模式」选成 `tomcat`，**启动命令不用自己写**——面板会自动装一个标准重启脚本
+`<ROOT>/bin/tc-restart.sh`，并用 `sh {root}/bin/tc-restart.sh` 调用它。
+
+**最简配置只要 4 项**（其余自动推导）：
+
+```json
+{
+  "deploy_mode": "tomcat",
+  "tomcat_home": "/opt/tomcat",
+  "artifact": "target",
+  "deploy_as": "ROOT.war"
+}
+```
+
+| 你填 | 面板自动得出 |
+| --- | --- |
+| `tomcat_home` | `tomcat_webapps` = `<home>/webapps`<br>`remote_root` = `<home>/deploy`<br>`exec_cwd` = `<home>`<br>`exec_start` = `sh {root}/bin/tc-restart.sh` |
+| `artifact: target` | 自动挑 `target/` 里**最新的 .war**（忽略 `-sources`） |
+| `deploy_as` 留空 | 默认 `ROOT.war` |
+
+**产物路径三种写法：**
+
+```jsonc
+"artifact": "target"          // 目录：自动挑最新 .war   ← 推荐，升级版本不用改
+"artifact": "target/*.war"    // glob：自动挑最新匹配项
+"artifact": "target/app.jar"  // 具体文件：原样使用
+```
+
+这样以后 war 从 `0.15.2` 升到 `0.15.3`，**面板配置一个字都不用改**。
+
+**标准重启脚本 `tc-restart.sh` 做什么：**
+
+| 命令 | 行为 |
+| --- | --- |
+| `sh tc-restart.sh` | 重启（默认） |
+| `sh tc-restart.sh status` | 查看状态，未运行返回非 0 |
+| `sh tc-restart.sh stop` | 只停止 |
+| `sh tc-restart.sh start` | 只启动 |
+
+脚本内部：
+
+1. **按 `catalina.base=<tomcat_home>` 精确匹配 PID** —— 不用 `pkill -f tomcat`，同机多个 Tomcat 不会互相误伤
+2. 先 `SIGTERM` 优雅关闭，等 `TOMCAT_STOP_TIMEOUT`（默认 20 秒）超时才 `kill -9`
+3. 启动前清理残留的 `temp/catalina.pid`
+4. **在 `CATALINA_HOME` 下执行 `bin/startup.sh`** —— Spring 应用必须在 Tomcat 根目录启动，否则读不到配置
+
+仓库里也放了一份独立版 [server/tomcat/tc-restart.sh](../server/tomcat/tc-restart.sh)，
+可以不经过面板直接拷到服务器上用：
+
+```bash
+sh tc-restart.sh /root/soft/apache-tomcat-9.0.86-end          # 重启
+sh tc-restart.sh /root/soft/apache-tomcat-9.0.86-end status   # 查看状态
+```
+
+**其它要点：**
+
+- 钩子会先删掉同名解包目录，否则 Tomcat 可能继续跑旧代码
+- `deploy_as: "ROOT.war"` 可以部署成根路径（Tomcat 独占时）
+- 回滚同样把上一版 war 放回 `webapps`
+
+## `transport: local`
+
+面板和目标应用在同一台机器时用，完全不碰 SSH：
+
+- Linux：`remote_root` 直接写 `/opt/apps/demo`
+- Windows：**路径按 POSIX 语义给**（面板会通过 bash 操作文件），例如 `/c/Users/me/app`，
+  并确保装了 Git Bash
+
+## 安全边界
+
+- 默认只监听 `127.0.0.1`；要对外开，先设 `server.token`，再改 `bind`。
+- 私钥只被面板读取用于 SSH，不会出现在日志里；密钥库**只存路径不存内容**。
+- 项目 ID 强制正则 `^[a-z][a-z0-9-]{1,30}$`，防止路径穿越。
+- 每个项目一把作业锁，同一项目不会并发发布。
+- 面板**不会**在服务器上创建用户、改 sudoers、装 systemd。
+
+## 前端开发
+
+```bash
+cd deploy-pipeline/panel/frontend
+pnpm install
+pnpm dev          # 本地开发，默认 http://localhost:5173/static/
+pnpm typecheck    # TypeScript 严格检查
+pnpm build        # 构建到 ../static/，后端可直接 serve
+```
+
+`vite.config.ts` 已设置 `base: /static/`，并拆分 React、Radix 与图标 vendor 包；普通使用者不需要执行前端构建，
+仓库中的 `panel/static/` 已包含可运行的生产资源。
+
+## 测试
+
+```bash
+cd deploy-pipeline/panel
+python -m unittest test_panel.py      # 143 项：打包/摘要/版本号时区/作业日志/Tomcat/配置/HTTP/密钥库/公钥/路径穿越/历史记录/健康检查
+python test_simple_e2e.py             # 7 项：真跑发布/备份/失败还原/演练/保留策略/回滚/不越界
+```
+
+E2E 用 `transport=local`，真实执行 `打包 → 上传 → 备份 → 解压 → 执行脚本`，不 mock 任何一步。
+Linux 上直接跑；Windows 上需要 Git Bash。
+
+## 和其它方案的关系
+
+```
+deploy-pipeline/
+├── ci/               托管 CI 触发（GitHub Actions / GitLab CI）
+├── local/            本机一条命令发布（deploy.sh 那套，带软链和健康检查）
+├── selfhost/         自建 git + push 钩子 / webhook
+└── panel/            ← 这个：Web 面板，极简三步流程
+```
+
+> 注意：面板走的是**极简流程**（备份目录 + 执行脚本 + 面板自己探健康），和 `server/deploy.sh` 那套
+> （`releases/` + `current` 软链 + systemd + `healthcheck.sh`）**不是同一条路径**。
+> 两者都有"健康检查不过就回滚"，但一个是面板驱动、一个是服务器脚本驱动。
+> `deploy-simple.ps1` 与面板行为一致。
+
+## 常见问题
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| `包结构不对，缺少 app/ 目录` | 产物没被打进包，检查 `artifact` 配置 |
+| `sha256 不一致` | 上传中断；面板自动重试 3 次，仍失败则中止（不会改动目标目录） |
+| `sh: ./program.sh: No such file or directory` | 「启动脚本」是在 `{root}/app` 里执行 `./program.sh` 的；脚本只放在部署根目录时（本项目约定）找不到。改用「启动命令」：`cd {root} && ./program.sh stop && … && ./program.sh start`，并把 `app/*.jar` 拷到根目录 |
+| `脚本执行失败，还原备份` | 启动命令跑不起来；已自动还原上一版，看日志里的真实报错 |
+| `没有可回滚的备份` | 首次部署还没产生备份 |
+| 打包后二进制没有执行权限 | 在项目的 `exec` 里加上文件名或 glob |
+| 填了健康检查却一直显示「未配健康检查」 | 方式选中的那一项没填：`http` 要 URL、`cmd` 要命令、`port` 要端口、`process` 要关键字 |
+| 发布被自动回滚了 | 健康检查没通过。日志里有 `✗ 健康检查未通过：…`，按那条原因修（端口/接口/进程名）；只想先发上去就关掉「不过就自动回滚」 |
+| 非 web 项目怎么判健康 | 用 `cmd` 或 `process`。例：`pgrep -f statistic-jar-with-dependencies.jar`；`cmd` 方式与 `sh -c` 不同，不会自己匹配自己 |
+| 重启面板后作业日志会没吗 | **不会**：输出实时推给浏览器，同时落盘到 `data/logs/<作业 id>.log`（留最近 200 个）。只有内存里的排队状态和实时流会断 |
+| 保存表单 / 状态刷新都要卡十几秒 | 系统自带的 OpenSSH 8.1p1 在设了 `ConnectTimeout` 时会等到超时才连上，每次探测白等 15s。面板会自动挑版本更新的 ssh（Windows 上一般用 Git 自带的 10.x），重启面板后生效；也可用 `PANEL_SSH` 指定客户端 |
+| Windows 上 `ssh` 报错 | 先用「SSH 密钥库 → 测试」定位；面板默认用版本更新的 OpenSSH，需要固定某份客户端时设 `PANEL_SSH`（系统自带或 Git 自带的 `ssh.exe` 都可以） |
+| Windows 上解压报 `Cannot connect to C:` | 面板已自动加 `--force-local`；若仍失败，把项目目录放到不带盘符的挂载路径下 |
+

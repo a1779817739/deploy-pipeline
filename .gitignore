@@ -1,0 +1,50 @@
+# ========== 密钥（真私钥，绝不入库）==========
+.ssh-deploy/
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+deploy_key
+deploy_key*
+id_rsa*
+id_ed25519*
+known_hosts
+
+# ========== 本地配置（含服务器地址/密钥路径）==========
+# 注意：*.example 结尾的模板文件不受影响
+deploy.env
+*.env
+.env
+.env.*
+!*.env.example
+projects.json
+pipeline.env
+deploy.conf
+secrets*.json
+credentials*.json
+
+# ========== 运行数据与产物 ==========
+data/
+logs/
+*.log
+dist-pkg/
+*.tar.gz
+
+# ========== Python ==========
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# ========== 前端 ==========
+node_modules/
+.vite/
+*.tsbuildinfo
+
+# ========== 编辑器 / 系统 ==========
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

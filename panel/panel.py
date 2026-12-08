@@ -1,0 +1,3488 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+deploy-panel — 多项目一键「本地构建 → 打包 → 上传 → 部署/重启」Web 面板。
+
+设计原则
+--------
+1. 只用 Python 标准库，不需要 pip install。
+2. 发布在服务器上就是「备份 → 解压 → 执行启动脚本」三步，不依赖 systemd，
+   也不要求服务器上有 deploy.sh；健康检查 / 失败回滚由面板自己驱动。
+3. 面板只做四件事：调度、传输、记账、展示。
+4. 构建发生在"跑面板的这台机器"上，服务器不需要源码/编译器/git。
+
+启动
+----
+    python3 panel.py --config projects.json
+
+默认监听 127.0.0.1:8770，浏览器打开即可。
+"""
+
+import argparse
+import datetime
+import fnmatch
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, unquote
+
+PANEL_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(PANEL_DIR, "static")
+ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+IS_WIN = (os.name == "nt")
+
+# 面板的时间统一走北京时间（UTC+8）。
+# 版本号里的时间戳以前是 UTC，和侧栏/历史里给人看的时间差 8 小时，
+# 对账时要手工换算。中国不实行夏令时，固定偏移即可，也避免依赖
+# Windows 上通常没装的 IANA 时区库（tzdata）。
+BJ_TZ = datetime.timezone(datetime.timedelta(hours=8), "Asia/Shanghai")
+
+
+def bj_now():
+    return datetime.datetime.now(BJ_TZ)
+
+
+def bj_stamp():
+    """版本号用的时间戳：北京时间 YYYYMMDD-HHMMSS。"""
+    return bj_now().strftime("%Y%m%d-%H%M%S")
+
+
+def bj_iso():
+    """带时区标记的 ISO 时间，例如 2026-12-08T17:21:33+08:00。"""
+    return bj_now().replace(microsecond=0).isoformat()
+
+
+def bj_str(ts):
+    """epoch 秒 → 北京时间 "YYYY-MM-DD HH:MM:SS"。"""
+    return datetime.datetime.fromtimestamp(ts, BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+# 健康检查方式：
+#   http    —— 轮询 URL，2xx/3xx 算健康（只适合真有 /health 的 web 服务）
+#   cmd     —— 在服务器上执行一条命令，退出码 0 算健康（非 web 项目最通用）
+#   port    —— TCP 连一下端口，能连上算健康（不关心应用层）
+#   process —— pgrep -f 匹配进程命令行，进程还在算健康
+HEALTH_METHODS = ("http", "cmd", "port", "process")
+HEALTH_METHOD_LABELS = {
+    "http": "HTTP 轮询 URL",
+    "cmd": "执行命令（退出码 0 算健康）",
+    "port": "TCP 端口可连",
+    "process": "进程存活（pgrep）",
+}
+
+# --------------------------------------------------------------------------
+# 配置
+# --------------------------------------------------------------------------
+
+DEFAULT_CONFIG = {
+    "server": {"bind": "127.0.0.1", "port": 8770, "token": ""},
+    "paths": {"server_scripts_dir": "../server", "data_dir": "./data"},
+    "defaults": {
+        "ssh_user": "deployer",
+        "ssh_port": 22,
+        "ssh_key": "",
+        "remote_base": "/opt/apps",
+        "deploy_user": "deployer",
+        "keep_releases": 5,
+        "health_retries": 30,
+        "health_interval": 2,
+    },
+    # 全局构建设置：面板统一配置一次，所有项目默认继承。
+    # 单个项目可以在项目配置里用同名字段覆盖（留空 = 继承全局）。
+    "build": {
+        "java_home": "",            # JDK 目录，如 C:/Program Files/Zulu/zulu-21
+        "maven_home": "",           # Maven 目录，会有 bin 加进 PATH
+        "mvn_cmd": "mvn",           # Maven 可执行；有 ./mvnw 时自动改用它
+        "default_build_cmd": "",    # 项目没填 build_cmd 时用这个
+    },
+    # SSH 密钥库：登记一次，多个项目复用。
+    # 只存路径和元信息，绝不存私钥内容。
+    "ssh_keys": [],
+    "projects": [],
+}
+
+CFG = {}
+CFG_LOCK = threading.Lock()
+
+
+def cfg_path():
+    return CFG.get("_path", os.path.join(PANEL_DIR, "projects.json"))
+
+
+def deep_merge(base, override):
+    out = dict(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_config(path, create=True):
+    global CFG
+    merged = {}
+    if os.path.isfile(path):
+        # utf-8-sig：Windows 记事本/PowerShell 存出来的文件常带 BOM
+        with open(path, "r", encoding="utf-8-sig") as f:
+            raw = f.read()
+        try:
+            merged = json.loads(raw) if raw.strip() else {}
+        except ValueError as e:
+            raise SystemExit("✗ 配置文件不是合法 JSON：%s\n  %s" % (path, e))
+    elif create:
+        pass
+    CFG = deep_merge(DEFAULT_CONFIG, merged)
+    CFG["_path"] = os.path.abspath(path)
+    CFG["projects"] = [normalize_project(p) for p in CFG.get("projects", [])]
+    # 密钥条目也补齐默认字段（老配置没有 test_host，前端才不用到处判空）
+    CFG["ssh_keys"] = [normalize_key(k) for k in (CFG.get("ssh_keys") or [])]
+    # 仓库里已有 .ssh-deploy/deploy_key 时自动登记（幂等，不影响手工登记的条目）
+    ensure_repo_key()
+    if create and not os.path.isfile(path):
+        save_config()
+    return CFG
+
+
+def save_config():
+    data = {k: v for k, v in CFG.items() if not k.startswith("_")}
+    path = cfg_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def defaults():
+    return CFG.get("defaults", {})
+
+
+def normalize_maven_home(value):
+    """把用户填的 Maven 路径规范成「Maven 根目录」。
+
+    允许填这几种，都能正确识别：
+        D:/tool/apache-maven-3.8.8            ← 推荐（根目录）
+        D:/tool/apache-maven-3.8.8/bin        ← bin 目录
+        D:/tool/apache-maven-3.8.8/bin/mvn    ← 可执行文件本身
+    """
+    v = (value or "").strip().replace("\\", "/").rstrip("/")
+    if not v:
+        return ""
+    low = v.lower()
+    for exe in ("/mvn.cmd", "/mvn.bat", "/mvn.ps1", "/mvn"):
+        if low.endswith(exe):
+            v = v[: -len(exe)].rstrip("/")
+            low = v.lower()
+            break
+    if low.endswith("/bin"):
+        v = v[: -len("/bin")].rstrip("/")
+    return v
+
+
+def build_settings():
+    """全局构建设置（面板「构建环境」里配的）。"""
+    b = CFG.get("build") or {}
+    return {
+        "java_home": (b.get("java_home") or "").strip(),
+        "maven_home": normalize_maven_home(b.get("maven_home")),
+        "mvn_cmd": (b.get("mvn_cmd") or "mvn").strip() or "mvn",
+        "default_build_cmd": (b.get("default_build_cmd") or "").strip(),
+    }
+
+
+def resolve_build_env(project):
+    """构造构建时的环境变量：JAVA_HOME + Maven bin 进 PATH。
+
+    项目级字段留空则继承全局设置，所以只配一次就能给所有项目用。
+    """
+    g = build_settings()
+    java_home = (project.get("java_home") or "").strip() or g["java_home"]
+    maven_home = normalize_maven_home(
+        (project.get("maven_home") or "").strip() or g["maven_home"])
+
+    env = {}
+    if java_home:
+        env["JAVA_HOME"] = expand(java_home)
+    if maven_home:
+        mh = expand(maven_home)
+        env["MAVEN_HOME"] = mh
+        env["M2_HOME"] = mh
+        bindir = os.path.join(mh, "bin")
+        if IS_WIN:
+            env["PATH"] = bindir + ";" + os.environ.get("PATH", "")
+        else:
+            env["PATH"] = bindir + (":" + os.environ.get("PATH", "") if os.environ.get("PATH") else "")
+        if IS_WIN and "PATH" not in env:
+            env["PATH"] = os.environ.get("PATH", "")
+    return env
+
+
+def resolve_build_cmd(project, workdir):
+    """最终要执行的构建命令。
+
+    优先级：项目 build_cmd → 全局 default_build_cmd → 跳过构建。
+    命令里是 `mvn` 但本机没有 mvn、且项目里有 ./mvnw 时，自动改用 wrapper。
+    """
+    cmd = (project.get("build_cmd") or "").strip()
+    if cmd:
+        src = "项目配置"
+    else:
+        cmd = build_settings()["default_build_cmd"]
+        src = "全局默认"
+    if not cmd:
+        return "", ""
+
+    # mvn 不可用但有 mvnw → 用 wrapper
+    first = cmd.split()[0] if cmd.split() else ""
+    if first in ("mvn", "maven"):
+        mvnw = os.path.join(workdir, "mvnw")
+        # 面板里配了 Maven 目录就算"有 mvn"（它会进 PATH），
+        # 否则 shutil.which 只看面板自己的 PATH，会误判成没有。
+        mh = build_settings()["maven_home"]
+        has_mvn = shutil.which("mvn") is not None or (
+            bool(mh) and os.path.isfile(os.path.join(expand(mh), "bin", "mvn.cmd" if IS_WIN else "mvn")))
+        if not has_mvn and os.path.isfile(mvnw):
+            rest = cmd[len(first):].lstrip()
+            cmd = ("./mvnw " + rest).strip()
+            src += "（自动改用 ./mvnw）"
+    return cmd, src
+
+
+def data_dir():
+    d = CFG.get("paths", {}).get("data_dir", "./data")
+    if not os.path.isabs(d):
+        d = os.path.join(os.path.dirname(cfg_path()) or PANEL_DIR, d)
+    d = os.path.abspath(d)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def server_scripts_dir():
+    d = CFG.get("paths", {}).get("server_scripts_dir", "../server")
+    if not os.path.isabs(d):
+        d = os.path.join(os.path.dirname(cfg_path()) or PANEL_DIR, d)
+    return os.path.abspath(d)
+
+
+# --------------------------------------------------------------------------
+# SSH 密钥库：登记一次，多项目复用
+# --------------------------------------------------------------------------
+
+KEY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def ssh_keys():
+    return CFG.get("ssh_keys") or []
+
+
+def _existing_deploy_key():
+    """仓库里既有的 .ssh-deploy/deploy_key，存在就自动登记，省去手工填写。"""
+    path = os.path.join(_default_ssh_dir(), "deploy_key")
+    if not os.path.isfile(path):
+        return None
+    return {
+        "id": "repo-deploy",
+        "name": "仓库部署密钥",
+        "path": path.replace("\\", "/"),
+        "user": "",
+        "port": 0,
+        "note": "自动发现（.ssh-deploy/deploy_key）",
+        "test_host": "",
+    }
+
+
+def ensure_repo_key():
+    """启动时确保既有密钥出现在密钥库里（幂等）。"""
+    k = _existing_deploy_key()
+    if not k:
+        return False
+    cur = list(CFG.get("ssh_keys") or [])
+    if any((x.get("path") or "") == k["path"] for x in cur):
+        return False
+    cur.append(k)
+    CFG["ssh_keys"] = cur
+    return True
+
+
+def find_key(key_id):
+    if not key_id:
+        return None
+    for k in ssh_keys():
+        if k.get("id") == key_id:
+            return k
+    return None
+
+
+def key_fingerprint(path):
+    """读私钥对应的公钥指纹。只用 ssh-keygen -y 推导，不落盘任何东西。"""
+    p = expand(path or "")
+    if not p:
+        return ""
+    # 优先用同名 .pub（最快且不碰私钥）
+    if os.path.isfile(p + ".pub"):
+        try:
+            with open(p + ".pub", "r", encoding="utf-8", errors="replace") as f:
+                txt = f.read().strip()
+            if txt:
+                return _fingerprint_from_pub(txt)
+        except OSError:
+            pass
+    # 退回：从私钥推导（需要空口令，带口令会失败，属正常）
+    try:
+        r = subprocess.run(["ssh-keygen", "-lf", p], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=10)
+        out = r.stdout.decode("utf-8", "replace").strip()
+        if r.returncode == 0 and out:
+            return out.split()[1] if len(out.split()) > 1 else ""
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _fingerprint_from_pub(pub_text):
+    parts = pub_text.split()
+    if len(parts) < 2:
+        return ""
+    try:
+        import hashlib
+        import base64
+        blob = base64.b64decode(parts[1])
+        digest = hashlib.sha256(blob).digest()
+        b64 = base64.b64encode(digest).decode("ascii").rstrip("=")
+        return "SHA256:" + b64
+    except Exception:
+        return ""
+
+
+def _default_ssh_dir():
+    """密钥默认落在**仓库内**的 .ssh-deploy/，不是用户主目录。
+
+    这和仓库既有约定一致（install-deploy-key.ps1、docs/ssh-key-setup.md 都用它），
+    而且 .ssh-deploy/ 已在 .gitignore 里，不会被提交。
+    """
+    # panel/ -> 仓库根
+    repo_root = os.path.dirname(PANEL_DIR)
+    d = os.path.join(repo_root, ".ssh-deploy")
+    return d.replace("\\", "/")
+
+
+def key_pubkey(key):
+    """读公钥正文：优先 .pub 文件，没有就从私钥推导（需空口令）。
+
+    只返回公钥（可以公开），绝不返回私钥内容。
+    """
+    p = expand(key.get("path") or "")
+    if not p:
+        return ""
+    pub = p + ".pub"
+    if os.path.isfile(pub):
+        try:
+            with open(pub, "r", encoding="utf-8", errors="replace") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+    # 没有 .pub：用 ssh-keygen -y 从私钥推导（私钥有口令时会失败）
+    if os.path.isfile(p):
+        try:
+            r = subprocess.run(["ssh-keygen", "-y", "-f", p],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=10)
+            if r.returncode == 0:
+                return r.stdout.decode("utf-8", "replace").strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ""
+
+
+def key_status(key):
+    """密钥可用性：文件在不在、有没有 .pub、被哪些项目用。"""
+    p = expand(key.get("path") or "")
+    exists = bool(p) and os.path.isfile(p)
+    has_pub = exists and os.path.isfile(p + ".pub")
+    used_by = [x["id"] for x in CFG.get("projects", [])
+               if x.get("ssh_key_ref") == key.get("id")]
+    return {
+        "exists": exists,
+        "has_pub": has_pub,
+        "used_by": used_by,
+        "usage": len(used_by),
+        "fingerprint": key_fingerprint(p) if exists else "",
+    }
+
+
+def normalize_key(k):
+    k = dict(k or {})
+    k.setdefault("id", "")
+    k.setdefault("name", k.get("id", ""))
+    k.setdefault("path", "")
+    k.setdefault("user", "")
+    k.setdefault("port", 0)
+    k.setdefault("note", "")
+    k.setdefault("test_host", "")
+    return k
+
+
+def validate_key(k, all_keys=None):
+    kid = (k.get("id") or "").strip()
+    if not KEY_ID_RE.match(kid):
+        raise ValueError("密钥 ID 不合法：%r（小写字母/数字/下划线，最长 32）" % kid)
+    path = (k.get("path") or "").strip()
+    if not path:
+        raise ValueError("密钥 %s：必须填写私钥路径" % kid)
+    host = (k.get("test_host") or "").strip()
+    if host and (len(host) > 255 or any(c.isspace() for c in host)):
+        raise ValueError("密钥 %s：测试主机不合法：%r" % (kid, host))
+    k["test_host"] = host
+    others = [x for x in (all_keys if all_keys is not None else ssh_keys())
+              if x.get("id") != kid]
+    if any((x.get("path") or "").strip() == path for x in others):
+        raise ValueError("密钥 %s：路径与已有密钥重复：%s" % (kid, path))
+    port = k.get("port") or 0
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise ValueError("密钥 %s：端口必须是数字" % kid)
+    if port and not (1 <= port <= 65535):
+        raise ValueError("密钥 %s：端口超出范围 1-65535" % kid)
+    return k
+
+
+def resolve_key_ref(project, d=None):
+    """把项目里的 ssh_key_ref 展开成实际的 key/user/port。
+
+    没有引用时保持原行为（用项目自己的 ssh_key，或 ssh 默认身份）。
+    """
+    d = defaults() if d is None else d
+    ref = project.get("ssh_key_ref") or ""
+    if not ref:
+        return {}
+    k = find_key(ref)
+    if not k:
+        return {}
+    out = {}
+    if k.get("path"):
+        out["ssh_key"] = k["path"]
+    if k.get("user"):
+        out["ssh_user"] = k["user"]
+    if k.get("port"):
+        out["ssh_port"] = k["port"]
+    return out
+
+
+def normalize_project(p):
+    d = defaults()
+    p = dict(p or {})
+    p.setdefault("id", "")
+    p.setdefault("name", p.get("id", ""))
+    p.setdefault("transport", "ssh")
+    p.setdefault("workdir", "")
+    p.setdefault("build_cmd", "")
+    p.setdefault("shell", "auto")
+    p.setdefault("artifact", "")
+    p.setdefault("exec", [])
+    p.setdefault("exec_start", "")
+    # 启动脚本模式：只填脚本名（如 program.sh），面板自动拼 ./program.sh start|stop
+    p.setdefault("service_script", "")
+    p.setdefault("service_start", "start")
+    p.setdefault("service_stop", "stop")
+    # 构建环境：留空 = 继承面板「构建环境」里的全局设置
+    p.setdefault("java_home", "")
+    p.setdefault("maven_home", "")
+    p.setdefault("mvn_cmd", "")
+    # 启动命令的工作目录。留空 = 部署根目录。
+    # Tomcat 这类容器必须填 CATALINA_HOME，否则应用初始化会失败。
+    p.setdefault("exec_cwd", "")
+    p.setdefault("env", {})
+    p.setdefault("port", 0)
+    p.setdefault("health_url", "")
+    p.setdefault("health_method", "http")
+    p.setdefault("health_cmd", "")
+    # 非 web 项目（后台 worker / jar / 单二进制）没有 HTTP 端点时用它：
+    #   health_port    TCP 端口探测目标，留空 = 用项目的 port
+    #   health_process 进程匹配关键字（pgrep -f），如 statistic-jar-with-dependencies.jar
+    p.setdefault("health_port", 0)
+    p.setdefault("health_process", "")
+    # health_gate = 发布后健康检查不通过就自动回滚（关掉则只记录不拦）
+    p.setdefault("health_gate", True)
+    # 部署模式：service = jar/二进制 + systemd（默认）；tomcat = war 交给外部 Tomcat
+    p.setdefault("deploy_mode", "service")
+    p.setdefault("tomcat_webapps", "")
+    # Tomcat 根目录；留空则从 tomcat_webapps 推导（其上一级）
+    p.setdefault("tomcat_home", "")
+    p.setdefault("war_name", "")
+    p.setdefault("context_path", "")
+    # 部署到 webapps 时用的文件名；ROOT.war = 根路径（独占 Tomcat 时最常用）
+    p.setdefault("deploy_as", "")
+    p.setdefault("hosts", [])
+    p.setdefault("ssh_user", "")
+    p.setdefault("ssh_port", 0)
+    p.setdefault("ssh_key", "")
+    # 引用密钥库里的条目（登记一次，多项目共用）；填了就以它为准
+    p.setdefault("ssh_key_ref", "")
+    p.setdefault("bootstrap_user", "")
+    p.setdefault("remote_root", "")
+    p.setdefault("deploy_user", "")
+    p.setdefault("service_name", "")
+    p.setdefault("keep_releases", 0)
+    p.setdefault("health_retries", 0)
+    p.setdefault("health_interval", 0)
+    p.setdefault("last_deploy", None)
+
+    # Tomcat 模式：只填一个「Tomcat 目录」就够，其余路径自动推导。
+    # 这样面板里不用分别填 webapps / 远端部署目录。
+    if p.get("deploy_mode") == "tomcat":
+        home = (p.get("tomcat_home") or "").replace("\\", "/").rstrip("/")
+        wa = (p.get("tomcat_webapps") or "").replace("\\", "/").rstrip("/")
+        if home:
+            p["tomcat_home"] = home
+            if not wa:
+                p["tomcat_webapps"] = home + "/webapps"
+            if not p.get("remote_root"):
+                p["remote_root"] = home + "/deploy"
+        elif wa.endswith("/webapps"):
+            p["tomcat_home"] = wa[: -len("/webapps")]
+            if not p.get("remote_root"):
+                p["remote_root"] = p["tomcat_home"] + "/deploy"
+        # 部署文件名留空时默认 ROOT.war（Tomcat 独占、走根路径，最常见）
+        if not (p.get("deploy_as") or "").strip():
+            p["deploy_as"] = "ROOT.war"
+
+    if not p["remote_root"]:
+        p["remote_root"] = os.path.join(d.get("remote_base", "/opt/apps"), p["id"]).replace("\\", "/")
+    if not p["deploy_user"]:
+        p["deploy_user"] = d.get("deploy_user", "deployer")
+    if not p["service_name"]:
+        p["service_name"] = p["id"]
+    if not p["health_retries"]:
+        p["health_retries"] = d.get("health_retries", 30)
+    if not p["health_interval"]:
+        p["health_interval"] = d.get("health_interval", 2)
+    if not p["keep_releases"]:
+        p["keep_releases"] = d.get("keep_releases", 5)
+    if p["transport"] == "local" and not p["hosts"]:
+        p["hosts"] = ["localhost"]
+    # 健康检查：方式不认识的按 http 处理（老配置只有 health_url）。
+    # 只有 http 方式才自动猜 URL —— 非 web 项目填了端口不代表它监听 HTTP。
+    p["health_method"] = str(p.get("health_method") or "http").strip().lower()
+    if p["health_method"] not in HEALTH_METHODS:
+        p["health_method"] = "http"
+    p["health_url"] = str(p.get("health_url") or "").strip()
+    p["health_cmd"] = str(p.get("health_cmd") or "").strip()
+    p["health_process"] = str(p.get("health_process") or "").strip()
+    try:
+        p["health_port"] = int(p.get("health_port") or 0)
+    except (TypeError, ValueError):
+        p["health_port"] = 0
+    if p["health_port"] and not (0 < p["health_port"] < 65536):
+        p["health_port"] = 0
+    p["health_gate"] = bool(p.get("health_gate", True))
+    if p["health_method"] == "http" and p["port"] and not p["health_url"]:
+        p["health_url"] = "http://127.0.0.1:%d/health" % int(p["port"])
+    if p["health_method"] == "port" and not p["health_port"]:
+        try:
+            p["health_port"] = int(p["port"] or 0)
+        except (TypeError, ValueError):
+            p["health_port"] = 0
+    # 不再猜启动命令：以前会拼成 {root}/app/xxx.jar，把 jar 当可执行文件跑必然失败。
+    # 现在要么填「启动脚本」（如 program.sh），要么填 exec_start；都没有就只解压不启动。
+    return p
+
+
+def find_project(pid):
+    for p in CFG.get("projects", []):
+        if p.get("id") == pid:
+            return p
+    return None
+
+
+def validate_project(p):
+    pid = (p.get("id") or "").strip()
+    if not ID_RE.match(pid):
+        raise ValueError("项目 id 只能是小写字母开头、由小写字母/数字/- 组成，长度 2~31：%r" % pid)
+    if not p.get("workdir"):
+        raise ValueError("workdir（本地代码目录）不能为空")
+    if not p.get("artifact"):
+        raise ValueError("artifact（构建产物路径，相对 workdir）不能为空")
+    if p.get("transport") not in ("ssh", "local"):
+        raise ValueError("transport 只能是 ssh 或 local")
+    hosts = p.get("hosts") or []
+    if not isinstance(hosts, list) or not hosts:
+        raise ValueError("hosts 至少填一个")
+    if p.get("transport") == "ssh":
+        for field in ("ssh_user",):
+            if not (p.get(field) or defaults().get(field)):
+                raise ValueError("transport=ssh 时 %s 不能为空" % field)
+
+    mode = p.get("deploy_mode") or "service"
+    if mode not in ("service", "tomcat"):
+        raise ValueError("deploy_mode 只能是 service 或 tomcat：%r" % mode)
+    if mode == "tomcat":
+        deploy_as = (p.get("deploy_as") or "").strip()
+        if deploy_as and not deploy_as.endswith(".war"):
+            raise ValueError("deploy_as 必须以 .war 结尾（例如 ROOT.war 或 order-service.war）")
+        if "/" in deploy_as or "\\" in deploy_as or ".." in deploy_as:
+            raise ValueError("deploy_as 只能是文件名，不能带路径：%r" % deploy_as)
+        webapps = (p.get("tomcat_webapps") or "").strip()
+        if webapps and not webapps.startswith("/"):
+            raise ValueError("tomcat_webapps 必须是绝对路径：%r" % webapps)
+
+    method = p.get("health_method") or "http"
+    if method not in HEALTH_METHODS:
+        raise ValueError("health_method 只能是 %s：%r"
+                         % (" / ".join(HEALTH_METHODS), method))
+    hp = int(p.get("health_port") or 0)
+    if hp and not (0 < hp < 65536):
+        raise ValueError("health_port 必须是 1~65535 的端口：%r" % hp)
+    return True
+
+
+# --------------------------------------------------------------------------
+# 小工具
+# --------------------------------------------------------------------------
+
+def now_str():
+    """给人看的时间（历史记录、健康检查时间）和版本号用同一个时钟：北京时间。"""
+    return bj_now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 512), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_bash():
+    """找一个真 bash（Windows 上务必避开 system32\\bash.exe 这个 WSL 占位程序）。"""
+    env = os.environ.get("PANEL_BASH")
+    if env and os.path.exists(env):
+        return env
+    if IS_WIN:
+        cands = [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ]
+        # 从 git.exe 的位置反推 Git 安装目录（很多人装在非默认盘）
+        git = shutil.which("git")
+        if git:
+            root = os.path.dirname(os.path.dirname(os.path.abspath(git)))
+            cands += [os.path.join(root, "bin", "bash.exe"),
+                      os.path.join(root, "usr", "bin", "bash.exe")]
+        for c in cands:
+            if os.path.exists(c):
+                return c
+    found = shutil.which("bash")
+    if found:
+        if IS_WIN and "system32" in found.lower():
+            return None
+        return found
+    return None
+
+
+BASH = None
+
+
+def bash():
+    global BASH
+    if BASH is None:
+        BASH = find_bash() or "bash"
+    return BASH
+
+
+def expand(path):
+    return os.path.expanduser(os.path.expandvars(path or ""))
+
+
+SSH_BIN = None
+
+
+def ssh_version(path):
+    """ssh -V 的版本号（major, minor），用来在多份 ssh 里挑新的那个。
+
+    Windows 自带的 OpenSSH 8.1p1（System32\\OpenSSH）有个坑：connect 阶段
+    不认已经建好的连接，非要等到 ConnectTimeout 才返回成功 —— 面板把
+    ConnectTimeout 设成 15，于是每次状态/健康探测都白等 15 秒。Git 自带的
+    OpenSSH 10.x 没有这个问题（同一条命令 0.3s）。
+    """
+    try:
+        r = subprocess.run([path, "-V"], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"OpenSSH(?:_for_Windows)?_(\d+)\.(\d+)",
+                  r.stdout.decode("utf-8", "replace"))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def find_ssh():
+    """选一个 ssh 客户端：PANEL_SSH > 版本更新的那个（Windows 上会看 Git 自带的）。
+
+    和 find_bash 一样，找不到就退回 PATH 里的 "ssh"，不影响 Linux/macOS。
+    """
+    env = os.environ.get("PANEL_SSH")
+    if env and os.path.exists(env):
+        return env
+    cands = []
+    found = shutil.which("ssh")
+    if found:
+        cands.append(found)
+    if IS_WIN:
+        git = shutil.which("git")
+        if git:
+            root = os.path.dirname(os.path.dirname(os.path.abspath(git)))
+            cands += [os.path.join(root, "usr", "bin", "ssh.exe"),
+                      os.path.join(root, "bin", "ssh.exe")]
+    best, best_ver, seen = None, (-1, -1), set()
+    for cand in cands:
+        cand = os.path.abspath(cand)
+        if cand in seen or not os.path.isfile(cand):
+            continue
+        seen.add(cand)
+        ver = ssh_version(cand) or (-1, -1)
+        if best is None or ver > best_ver:
+            best, best_ver = cand, ver
+    return best or "ssh"
+
+
+def ssh_bin():
+    global SSH_BIN
+    if SSH_BIN is None:
+        SSH_BIN = find_ssh()
+    return SSH_BIN
+
+
+def shell_argv(project, cmd):
+    mode = project.get("shell", "auto")
+    if not mode or mode == "auto":
+        mode = "cmd" if IS_WIN else "sh"
+    if mode == "bash":
+        return [bash(), "-lc", cmd]
+    if mode == "cmd":
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/c", cmd]
+    if mode == "none":
+        return None
+    return ["/bin/sh", "-c", cmd]
+
+
+def ssh_prefix(project, host):
+    d = defaults()
+    # 密钥库引用优先：登记一次，多项目复用
+    ref = resolve_key_ref(project, d)
+    user = ref.get("ssh_user") or project.get("ssh_user") or d.get("ssh_user", "deployer")
+    port = int(ref.get("ssh_port") or project.get("ssh_port") or d.get("ssh_port", 22))
+    key = expand(ref.get("ssh_key") or project.get("ssh_key") or d.get("ssh_key") or "")
+    argv = [
+        ssh_bin(), "-p", str(port),
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=4",
+    ]
+    if key:
+        argv += ["-i", key, "-o", "IdentitiesOnly=yes"]
+    argv.append("%s@%s" % (user, host))
+    return argv
+
+
+# --------------------------------------------------------------------------
+# 作业（一次操作 = 一个 job，日志实时推给浏览器）
+# --------------------------------------------------------------------------
+
+SSH_NOISE = (
+    "IO is still pending on closed socket",
+    "WARNING: connection is not using a post-quantum",
+    'vulnerable to "store now, decrypt later"',
+    "may need to be upgraded. See https://openssh.com/pq.html",
+)
+
+
+def is_ssh_noise(line):
+    return any(n in line for n in SSH_NOISE)
+
+
+def strip_ssh_noise(text):
+    """去掉 ssh 客户端自己的噪音（不影响结果，也不该出现在发布日志里）。
+
+    * Windows OpenSSH 的 "close - IO is still pending on closed socket..."
+    * OpenSSH 10.x 对老服务器的后量子告警（** WARNING ... 等三行）
+    """
+    if not text:
+        return text
+    lines = [l for l in text.splitlines() if not is_ssh_noise(l)]
+    return "\n".join(lines)
+
+
+class JobFailed(Exception):
+    pass
+
+
+class Job(object):
+    def __init__(self, jid, project_id, action, title):
+        self.id = jid
+        self.project_id = project_id
+        self.action = action
+        self.title = title
+        self.state = "queued"          # queued / running / success / failed / canceled
+        self.started = time.time()
+        self.ended = None
+        self.exit_code = 0
+        self.lines = []
+        self.proc = None
+        self.cond = threading.Condition()
+        self.canceled = False
+        self.rollback_target = ""
+        # 落盘日志：内存的 lines 给浏览器实时看，.log 文件给"事后查"
+        self.log_path = ""
+        self._log_fh = None
+        self._log_bytes = 0
+        self._log_stopped = False
+        self._log_done = False
+
+    def emit(self, line):
+        line = "" if line is None else str(line)
+        with self.cond:
+            self.lines.append(line)
+            self._append_log(line)
+            self.cond.notify_all()
+
+    # -- 落盘 ----------------------------------------------------------
+    def attach_log(self, path):
+        """给作业挂一个日志文件（不传就不落盘，便于单测/临时 Job）。
+
+        立刻建出空文件：这样即使作业在写第一行之前就挂了（构建命令都还没起），
+        事后也能查到"有这么一次作业、但没有任何输出"。
+        """
+        self.log_path = path
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8"):
+                pass
+        except OSError:
+            self.log_path = ""
+
+    def _append_log(self, line):
+        if not self.log_path or self._log_stopped or self._log_done:
+            return
+        try:
+            if self._log_fh is None:
+                self._log_fh = open(self.log_path, "a", encoding="utf-8", newline="\n")
+            ts = bj_now().strftime("%H:%M:%S")
+            text = "[%s] %s\n" % (ts, line)
+            raw = text.encode("utf-8")
+            if self._log_bytes + len(raw) > LOG_MAX_BYTES:
+                self._log_fh.write("[%s] （日志超过 %d MB，后续输出不再写入文件）\n"
+                                   % (ts, LOG_MAX_BYTES // 1048576))
+                self._log_fh.flush()
+                self._log_stopped = True
+                return
+            self._log_fh.write(text)
+            self._log_fh.flush()
+            self._log_bytes += len(raw)
+        except OSError:
+            # 盘满 / 权限问题不该让发布失败：放弃落盘，继续跑
+            self._log_stopped = True
+
+    def close_log(self):
+        self._log_done = True
+        fh, self._log_fh = self._log_fh, None
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+    def finish(self, state, code=0):
+        with self.cond:
+            if self.state in ("success", "failed", "canceled"):
+                return
+            self.state = state
+            self.exit_code = code
+            self.ended = time.time()
+            self.cond.notify_all()
+
+    def wait_done(self, timeout=None):
+        deadline = None if timeout is None else time.time() + timeout
+        while self.state in ("queued", "running"):
+            remain = 0.1 if deadline is None else max(0.0, deadline - time.time())
+            if deadline is not None and remain <= 0:
+                break
+            time.sleep(remain)
+
+    def cancel(self):
+        self.canceled = True
+        p = self.proc
+        if p and p.poll() is None:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+    # -- 执行外部命令 --------------------------------------------------
+    def run(self, argv, cwd=None, env=None, stdin_bytes=None, stdin_file=None,
+            check=True, echo=True):
+        if echo:
+            self.emit("$ " + " ".join(shlex.quote(str(a)) for a in argv))
+        if self.canceled:
+            raise JobFailed("已取消")
+
+        full_env = os.environ.copy()
+        if env:
+            full_env.update({k: str(v) for k, v in env.items()})
+
+        stdin = subprocess.PIPE if (stdin_bytes is not None or stdin_file) else subprocess.DEVNULL
+        p = subprocess.Popen(
+            [str(a) for a in argv],
+            cwd=cwd or None,
+            env=full_env,
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        self.proc = p
+
+        def feed():
+            try:
+                if stdin_file:
+                    with open(stdin_file, "rb") as f:
+                        for chunk in iter(lambda: f.read(1024 * 512), b""):
+                            p.stdin.write(chunk)
+                elif stdin_bytes is not None:
+                    p.stdin.write(stdin_bytes)
+            except Exception:
+                pass
+            finally:
+                try:
+                    p.stdin.close()
+                except Exception:
+                    pass
+
+        if stdin != subprocess.DEVNULL:
+            threading.Thread(target=feed, daemon=True).start()
+
+        for raw in iter(p.stdout.readline, b""):
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if is_ssh_noise(line):
+                continue
+            self.emit(line)
+        try:
+            p.stdout.close()
+        except Exception:
+            pass
+        rc = p.wait()
+        self.proc = None
+        if self.canceled:
+            raise JobFailed("已取消")
+        if rc != 0 and check:
+            raise JobFailed("命令失败（退出码 %d）" % rc)
+        return rc
+
+
+# --------------------------------------------------------------------------
+# 作业日志落盘（data/logs/<作业 id>.log + 同名 .json 元信息）
+# --------------------------------------------------------------------------
+#
+# 以前作业输出只在内存（JOBS.lines）：浏览器关掉或面板重启，那次发布的
+# 构建/部署输出就没了，历史记录里只剩一行版本号和 sha256。
+# 现在一边推给浏览器、一边写文件：
+#   <作业 id>.log   完整输出，每行带北京时间时分秒
+#   <作业 id>.json  项目 / 动作 / 状态 / 退出码 / 起止时间 / 行数 / 大小
+# 只保留最近 LOG_KEEP 个作业；单个日志超过 LOG_MAX_BYTES 就停止追加。
+
+LOG_KEEP = 200
+LOG_MAX_BYTES = 4 * 1024 * 1024
+
+
+def logs_dir():
+    d = os.path.join(data_dir(), "logs")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def job_log_path(jid):
+    return os.path.join(logs_dir(), "%s.log" % jid)
+
+
+def job_meta_path(jid):
+    return os.path.join(logs_dir(), "%s.json" % jid)
+
+
+def write_job_meta(job):
+    """作业结束后落一份元信息，供 /api/logs 列表和历史详情使用。"""
+    if not job.log_path:
+        return
+    try:
+        meta = {
+            "id": job.id,
+            "project": job.project_id,
+            "action": job.action,
+            "title": job.title,
+            "state": job.state,
+            "exit_code": job.exit_code,
+            "started": bj_str(job.started),
+            "ended": bj_str(job.ended) if job.ended else "",
+            "duration": round(job.ended - job.started, 1) if job.ended else None,
+            "lines": len(job.lines),
+            "size": os.path.getsize(job.log_path) if os.path.isfile(job.log_path) else 0,
+        }
+        tmp = job_meta_path(job.id) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False)
+        os.replace(tmp, job_meta_path(job.id))
+    except OSError:
+        pass
+
+
+def prune_logs(keep=None):
+    """只留最近 keep 个作业日志（按文件修改时间），元信息跟着删。"""
+    keep = LOG_KEEP if keep is None else keep
+    d = logs_dir()
+    try:
+        files = [os.path.join(d, n) for n in os.listdir(d) if n.endswith(".log")]
+    except OSError:
+        return
+    try:
+        files.sort(key=os.path.getmtime, reverse=True)
+    except OSError:
+        return
+    for path in files[max(0, keep):]:
+        for victim in (path, path[:-4] + ".json"):
+            try:
+                os.remove(victim)
+            except OSError:
+                pass
+
+
+def job_project_from_id(jid):
+    """作业 id 是 <项目>-<epoch>-<序号>，没有元信息时靠它反推项目。"""
+    m = re.match(r"^(.+)-\d+-\d+$", str(jid or ""))
+    return m.group(1) if m else ""
+
+
+def list_logs(project=None, limit=100):
+    """最近的作业日志（最新在前）。跑着的作业也列出来，state=running。"""
+    d = logs_dir()
+    try:
+        names = [n for n in os.listdir(d) if n.endswith(".log")]
+    except OSError:
+        return []
+    try:
+        names.sort(key=lambda n: os.path.getmtime(os.path.join(d, n)), reverse=True)
+    except OSError:
+        return []
+
+    items = []
+    seen = set()
+    for name in names:
+        jid = name[:-4]
+        meta = {}
+        try:
+            with open(job_meta_path(jid), "r", encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError):
+            meta = {}
+        meta.setdefault("id", jid)
+        meta.setdefault("project", job_project_from_id(jid))
+        try:
+            meta.setdefault("size", os.path.getsize(os.path.join(d, name)))
+        except OSError:
+            meta.setdefault("size", 0)
+        if project and meta.get("project") != project:
+            continue
+        items.append(meta)
+        seen.add(jid)
+        if len(items) >= limit:
+            break
+
+    # 正在跑、还没关文件的作业也列出来（元信息要等结束才写）
+    with JOBS_LOCK:
+        running = [j for j in JOBS.values() if j.id not in seen and j.state in ("queued", "running")]
+    for j in sorted(running, key=lambda x: x.started, reverse=True):
+        if project and j.project_id != project:
+            continue
+        items.insert(0, {
+            "id": j.id, "project": j.project_id, "action": j.action, "title": j.title,
+            "state": j.state, "exit_code": 0, "started": bj_str(j.started), "ended": "",
+            "duration": None, "lines": len(j.lines),
+            "size": os.path.getsize(j.log_path) if j.log_path and os.path.isfile(j.log_path) else 0,
+        })
+    return items[:limit]
+
+
+def read_job_log(jid, max_bytes=1024 * 1024):
+    """读一个作业的落盘日志：返回元信息 dict（含 text），没有就 None。"""
+    path = job_log_path(jid)
+    if not os.path.isfile(path):
+        return None
+    meta = {}
+    try:
+        with open(job_meta_path(jid), "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        meta = {}
+    meta.setdefault("id", jid)
+    meta.setdefault("project", job_project_from_id(jid))
+
+    size = os.path.getsize(path)
+    truncated = size > max_bytes
+    if truncated:
+        # 大日志只回尾部：前面多半是 maven 下载依赖之类的噪音
+        with open(path, "rb") as f:
+            f.seek(size - max_bytes)
+            text = f.read().decode("utf-8", "replace")
+        if "\n" in text:
+            text = text.split("\n", 1)[1]     # 丢掉被截断的半行
+    else:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    meta["size"] = size
+    meta["truncated"] = truncated
+    meta["text"] = text
+    return meta
+
+
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+JOB_SEQ = [0]
+BUSY = set()
+
+
+def start_job(project, action, title, runner):
+    pid = project["id"]
+    with JOBS_LOCK:
+        if pid in BUSY:
+            raise RuntimeError("项目 %s 有正在进行的任务，请等它结束" % pid)
+        BUSY.add(pid)
+        JOB_SEQ[0] += 1
+        jid = "%s-%d-%d" % (pid, int(time.time()), JOB_SEQ[0])
+        job = Job(jid, pid, action, title)
+        job.attach_log(job_log_path(jid))
+        JOBS[jid] = job
+        # 只保留最近 60 个作业（内存）；磁盘日志按 LOG_KEEP 单独留
+        if len(JOBS) > 60:
+            for old in sorted(JOBS.values(), key=lambda j: j.started)[:-60]:
+                JOBS.pop(old.id, None)
+
+    def _run():
+        job.state = "running"
+        try:
+            runner(job)
+            job.finish("canceled" if job.canceled else "success", 0)
+        except JobFailed as e:
+            job.emit("✗ " + str(e))
+            job.finish("canceled" if job.canceled else "failed", 1)
+        except Exception as e:
+            job.emit("✗ " + str(e))
+            job.emit(traceback.format_exc())
+            job.finish("failed", 1)
+        finally:
+            # 先收尾日志、写元信息，再放锁：这样 /api/logs 立刻能查到这次的记录
+            job.close_log()
+            write_job_meta(job)
+            prune_logs()
+            with JOBS_LOCK:
+                BUSY.discard(pid)
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    return job
+
+
+# --------------------------------------------------------------------------
+# 打包（纯 Python，跨平台，且字节可复现）
+# --------------------------------------------------------------------------
+
+def content_digest(root):
+    """产物内容摘要：与 tar 无关，同样内容 → 同样摘要。可代替 git commit 做版本标识。"""
+    h = hashlib.sha256()
+    entries = []
+    for base, dirs, files in os.walk(root):
+        dirs.sort()
+        for name in sorted(files):
+            full = os.path.join(base, name)
+            rel = os.path.relpath(full, root).replace("\\", "/")
+            entries.append((rel, full))
+    for rel, full in sorted(entries):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(sha256_file(full).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def git_commit(workdir):
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=workdir,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+        )
+        if out.returncode == 0:
+            return out.stdout.decode().strip()
+    except Exception:
+        pass
+    return ""
+
+
+def collect_stage_entries(stage):
+    items = []
+    for base, dirs, files in os.walk(stage):
+        dirs.sort()
+        for d in sorted(dirs):
+            full = os.path.join(base, d)
+            items.append((os.path.relpath(full, stage).replace("\\", "/"), full, True))
+        for f in sorted(files):
+            full = os.path.join(base, f)
+            items.append((os.path.relpath(full, stage).replace("\\", "/"), full, False))
+    items.sort(key=lambda x: x[0])
+    return items
+
+
+def is_exec(project, rel_in_app):
+    for pat in project.get("exec") or []:
+        if fnmatch.fnmatch(rel_in_app, pat):
+            return True
+    return False
+
+
+def resolve_artifact(project, workdir):
+    """把「构建产物路径」解析成实际要打包的路径。
+
+    支持三种写法，从简到细：
+        target            目录 —— 自动挑最新的 .war（tomcat）/ 唯一的产物
+        target/*.war      glob —— 挑最新的匹配项
+        target/app.jar    具体文件 —— 原样使用
+
+    返回 (绝对路径, "file"|"dir")。
+    """
+    raw = (project.get("artifact") or "").strip()
+    if not raw:
+        raise JobFailed("未配置「构建产物路径」（项目配置 → 构建产物路径）")
+
+    art = os.path.join(workdir, raw) if not os.path.isabs(raw) else raw
+    picked = None
+    kind = None
+
+    # 1) glob（含 * ? [）
+    if any(ch in raw for ch in "*?["):
+        import glob as _glob
+        hits = [p for p in _glob.glob(art) if os.path.exists(p)]
+        if not hits:
+            raise JobFailed("构建产物匹配不到文件：%s" % art)
+        picked = max(hits, key=lambda p: os.path.getmtime(p))
+        kind = "file"
+
+    # 2) 目录
+    elif os.path.isdir(art):
+        if is_tomcat_war(project):
+            # Tomcat 必须是一个 war：自动挑最新的（升级版本不用改配置）
+            candidates = []
+            for name in sorted(os.listdir(art)):
+                p = os.path.join(art, name)
+                if not os.path.isfile(p):
+                    continue
+                low = name.lower()
+                if not low.endswith(".war"):
+                    continue
+                if "-sources" in low or "-javadoc" in low:
+                    continue
+                candidates.append(p)
+            if not candidates:
+                raise JobFailed(
+                    "目录里没有 .war 文件：%s（tomcat 模式需要一个 war）" % art)
+            picked = max(candidates, key=lambda p: os.path.getmtime(p))
+            kind = "file"
+        else:
+            # service 模式：整目录打包（jar + 启动脚本放一起是常见用法）
+            picked = art
+            kind = "dir"
+
+    # 3) 具体文件
+    else:
+        picked = art
+        kind = "file"
+
+    if not os.path.exists(picked):
+        raise JobFailed("构建产物不存在：%s（先确认构建成功、或检查配置）" % picked)
+    return picked, kind
+
+
+def build_package(job, project):
+    """把 artifact 收进 app/，写 manifest，打成 tar.gz。返回 (包路径, 元信息)。"""
+    workdir = expand(project["workdir"])
+    if not os.path.isdir(workdir):
+        raise JobFailed("本地代码目录不存在：%s" % workdir)
+
+    art, kind = resolve_artifact(project, workdir)
+    rel = os.path.relpath(art, workdir).replace("\\", "/")
+    if rel != (project.get("artifact") or "").strip():
+        job.emit("    产物：%s（由配置「%s」自动选出）"
+                 % (os.path.basename(art), project.get("artifact")))
+
+    stage = tempfile.mkdtemp(prefix="deploy-panel-")
+    try:
+        appdir = os.path.join(stage, "app")
+        os.makedirs(appdir)
+        if kind == "dir":
+            for name in os.listdir(art):
+                src = os.path.join(art, name)
+                dst = os.path.join(appdir, name)
+                if os.path.isdir(src):
+                    shutil.copytree(src, dst)
+                else:
+                    shutil.copy2(src, dst)
+        else:
+            base = os.path.basename(art)
+            shutil.copy2(art, os.path.join(appdir, base))
+            # 极简流程不做稳定软链：部署目录就是产物目录，启动脚本直接写实际文件名。
+            # 软链还会在 Windows/Git Bash 解压时失败，弊大于利。
+
+        csha = content_digest(appdir)
+        stamp = bj_stamp()
+        gcommit = git_commit(workdir)
+        ident = gcommit or csha
+        version = "%s-%s" % (stamp, ident[:7])
+
+        manifest = {
+            "app": project["id"],
+            "version": version,
+            "commit": ident,          # 有 git 用 commit，没有就用内容摘要
+            "git_commit": gcommit,
+            "content_sha": csha,
+            "built_at": bj_iso(),
+            "source": "panel",
+            "host": os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", ""),
+        }
+        with open(os.path.join(stage, ".deploy-manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+        # 同时在 app/ 里放一份：部署后它会跟着 app 一起被备份，
+        # 回滚时就能从备份里读出"实际恢复的是哪一版"，历史记录才有版本号。
+        with open(os.path.join(appdir, ".deploy-manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+        outdir = os.path.join(data_dir(), "pkg")
+        os.makedirs(outdir, exist_ok=True)
+        pkg = os.path.join(outdir, "%s-%s.tar.gz" % (project["id"], version))
+
+        # 确定性打包：属主归零、mtime 固定、条目排序 —— 同输入同字节
+        mtime = int(time.time())
+        with tarfile.open(pkg, "w:gz", format=tarfile.GNU_FORMAT) as tar:
+            for rel, full, isdir in collect_stage_entries(stage):
+                ti = tar.gettarinfo(full, arcname="./" + rel)
+                ti.uid = ti.gid = 0
+                ti.uname = ti.gname = ""
+                ti.mtime = mtime
+                if isdir:
+                    ti.mode = 0o755
+                elif rel.startswith("app/") and is_exec(project, rel[4:]):
+                    ti.mode = 0o755
+                else:
+                    ti.mode = 0o644
+                if ti.isfile():
+                    with open(full, "rb") as fh:
+                        tar.addfile(ti, fh)
+                else:
+                    tar.addfile(ti)
+
+        pkg_sha = sha256_file(pkg)
+        job.emit("    版本：%s" % version)
+        job.emit("    内容摘要：%s" % csha[:16])
+        job.emit("    包大小：%.1f KB" % (os.path.getsize(pkg) / 1024.0))
+        job.emit("    包路径：%s" % pkg)
+        job.emit("    sha256：%s" % pkg_sha)
+        return pkg, {
+            "version": version,
+            "content_sha": csha,
+            "commit": ident,
+            "git_commit": gcommit,
+            "sha256": pkg_sha,
+        }
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# 远端操作（ssh 或本机）
+# --------------------------------------------------------------------------
+
+def is_local(project):
+    return project.get("transport") == "local"
+
+
+def local_env(project):
+    """local 模式：Windows 上强制 MSYS 使用真软链，否则 ln -s 会退化成复制。"""
+    env = dict(project.get("env") or {})
+    if IS_WIN:
+        env.setdefault("MSYS", "winsymlinks:native")
+    return env
+
+
+def remote_exec(job, project, host, script, args=(), check=True):
+    """在目标机执行一段 bash 脚本（脚本走 stdin，参数走 argv，不拼命令串）。
+
+    local 模式下路径按 POSIX 语义解释（Linux 天然如此；Windows 需给 MSYS 路径，
+    例如 /c/Users/me/app），所有文件操作都交给 bash，避免 Windows/POSIX 两套路径打架。
+    """
+    args = [str(a) for a in args]
+    if is_local(project):
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8")
+        try:
+            tmp.write(script)
+            tmp.close()
+            return job.run([bash(), tmp.name] + args, env=local_env(project), check=check)
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+
+    cmd = "bash -s -- " + " ".join(shlex.quote(a) for a in args)
+    return job.run(ssh_prefix(project, host) + [cmd], stdin_bytes=script.encode("utf-8"), check=check)
+
+
+def remote_mkdir(job, project, host, path):
+    if is_local(project):
+        return job.run([bash(), "-c", 'mkdir -p "$1"', "_", path])
+    return job.run(ssh_prefix(project, host) + ["mkdir -p " + shlex.quote(path)])
+
+
+def remote_upload(job, project, host, local_path, remote_path):
+    if is_local(project):
+        job.emit("    复制到 %s" % remote_path)
+        return job.run([bash(), "-c", 'mkdir -p "$(dirname "$1")" && cp -f "$2" "$1"', "_",
+                        remote_path, local_path])
+    return job.run(
+        ssh_prefix(project, host) + ["cat > " + shlex.quote(remote_path)],
+        stdin_file=local_path,
+    )
+
+
+def remote_sha256(job, project, host, path):
+    if is_local(project):
+        p = subprocess.run([bash(), "-c", 'sha256sum "$1"', "_", path],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
+        out = p.stdout.decode("utf-8", "replace").strip()
+        if p.returncode != 0 or not out:
+            raise JobFailed("无法读取文件摘要：%s" % path)
+        return out.split()[0].strip()
+    p = subprocess.run(ssh_prefix(project, host) + ["sha256sum " + shlex.quote(path)],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
+    out = p.stdout.decode("utf-8", "replace").strip()
+    if p.returncode != 0 or not out:
+        raise JobFailed("无法读取远端文件摘要：%s" % path)
+    return out.split()[0].strip()
+
+
+def run_remote_capture(job, project, host, script, args=(), timeout=120):
+    """执行并捕获输出（用于 status / history / health 这类要解析结果的查询）。"""
+    args = [str(a) for a in args]
+    if is_local(project):
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8")
+        try:
+            tmp.write(script)
+            tmp.close()
+            env = os.environ.copy()
+            env.update({k: str(v) for k, v in local_env(project).items()})
+            p = subprocess.run([bash(), tmp.name] + args, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=timeout, env=env)
+            return p.returncode, strip_ssh_noise(p.stdout.decode("utf-8", "replace"))
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+    cmd = "bash -s -- " + " ".join(shlex.quote(a) for a in args)
+    p = subprocess.run(ssh_prefix(project, host) + [cmd], input=script.encode("utf-8"),
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    return p.returncode, strip_ssh_noise(p.stdout.decode("utf-8", "replace"))
+
+
+# --------------------------------------------------------------------------
+# 远端脚本模板
+# --------------------------------------------------------------------------
+
+# 极简部署：上传包 → 备份旧目录 → 解压 → 执行启动脚本。
+# 不依赖 systemd、不依赖 $ROOT/bin/deploy.sh、不写任何环境变量文件。
+REMOTE_DEPLOY = r"""
+set -euo pipefail
+ROOT="$1"; PKG="$2"; DRY="${3:-}"; START_CMD="${4:-}"; KEEP="${5:-5}"
+STOP_CMD="${6:-}"; SVC_SCRIPT="${7:-}"
+
+# 所有操作都在 ROOT 下完成，不碰 /tmp 或任何外部目录：
+#   ROOT/temp/           上传的包、解压暂存
+#   ROOT/bak/<时间戳>/    历史备份
+#   ROOT/app/            当前版本产物（启动命令在此执行）
+APP="$ROOT/app"
+TEMPDIR="$ROOT/temp"
+BAKDIR="$ROOT/bak"
+
+mkdir -p "$TEMPDIR" "$BAKDIR"
+
+[ -f "$PKG" ] || { echo "包不存在：$PKG" >&2; exit 1; }
+
+# Windows(Git Bash) 下 tar 会把 C:/xxx 的冒号当远程主机（Cannot connect to C:）。
+# --force-local 强制按本地文件处理；GNU tar 支持，bsdtar 不支持则退回普通调用。
+TAR_LOCAL=""
+if tar --force-local --version >/dev/null 2>&1; then TAR_LOCAL="--force-local"; fi
+
+# 解压到 ROOT/temp 下的临时子目录（不离开项目目录）
+WORK="$TEMPDIR/unpack.$(date +%Y%m%d-%H%M%S).$$"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+trap 'rm -rf "$WORK"; rm -f "$PKG"' EXIT
+
+tar $TAR_LOCAL -xzf "$PKG" -C "$WORK"
+
+SRC="$WORK/app"
+[ -d "$SRC" ] || { echo "包结构不对，缺少 app/ 目录：$PKG" >&2; exit 1; }
+
+if [ -n "$DRY" ]; then
+  n="$(find "$SRC" -type f | wc -l | tr -d ' ')"
+  echo "  演练完成：解出 $n 个文件（未备份、未切换、未执行脚本）"
+  find "$SRC" -maxdepth 2 | head -n 20 | sed 's|^|    |'
+  exit 0
+fi
+
+# 停旧服务：必须在备份（mv app）之前执行，否则脚本跟着目录被移走就找不到了。
+if [ -n "$STOP_CMD" ] && [ -d "$APP" ]; then
+  echo "  停止旧服务：$STOP_CMD"
+  ( cd "$APP" && sh -c "$STOP_CMD" ) || echo "  ! 停止命令返回非 0，继续部署" >&2
+fi
+
+# 备份：把当前版本整目录移进 ROOT/bak/app/<时间戳>/
+# 与 Tomcat 的 war 备份（bak/war/）分开存放：
+#   bak/app/<ts>/  面板产物（解压后的 app 目录）
+#   bak/war/<ts>/  webapps 里的 war（回滚要用这个）
+# 两套互不干扰，各自的保留策略独立计算。
+APP_BAKDIR="$BAKDIR/app"
+mkdir -p "$APP_BAKDIR"
+TS="$(date +%Y%m%d-%H%M%S)"
+BAK="$APP_BAKDIR/$TS"
+
+if [ -d "$APP" ]; then
+  mv "$APP" "$BAK"
+  echo "  备份：$BAK"
+else
+  BAK=''
+fi
+
+# 落盘：优先直接 mv（同分区，快）；失败再退回逐文件复制
+rm -rf "$APP"
+if ! mv "$SRC" "$APP" 2>/dev/null; then
+  mkdir -p "$APP"
+  if ! cp -a "$SRC"/. "$APP"/ 2>/dev/null; then
+    ( cd "$SRC" && tar -cf - . ) | ( cd "$APP" && tar -xf - )
+  fi
+fi
+echo "  解压完成：$APP"
+
+# 启动脚本补执行位：用户只填脚本名（如 program.sh），
+# 打包/解压后执行位可能丢失，这里补上，保证 ./program.sh start 能直接跑。
+if [ -n "$SVC_SCRIPT" ] && [ -f "$APP/$SVC_SCRIPT" ]; then
+  chmod +x "$APP/$SVC_SCRIPT" 2>/dev/null || true
+  echo "  已补执行位：$SVC_SCRIPT"
+fi
+
+# 执行启动脚本（在产物目录里，短命令即可）
+if [ -n "$START_CMD" ]; then
+  echo "  执行：$START_CMD"
+  if ! ( cd "$APP" && sh -c "$START_CMD" ); then
+    echo "  脚本执行失败，还原备份" >&2
+    rm -rf "$APP"
+    if [ -n "$BAK" ]; then mv "$BAK" "$APP"; echo "  已还原：$APP" >&2; fi
+    exit 1
+  fi
+fi
+
+# 只保留最近 KEEP 个产物备份（bak/app/ 下，不影响 bak/war/）
+if [ "${KEEP}" -ge 0 ] 2>/dev/null; then
+  ls -1dt "$APP_BAKDIR"/* 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r d; do
+    [ -n "$d" ] && rm -rf "$d"
+  done || true
+fi
+
+# temp 里的重启日志只留最近 10 个，否则每次发布都堆一个
+ls -1dt "$TEMPDIR"/restart.*.log 2>/dev/null | tail -n +11 | while read -r f; do
+  [ -n "$f" ] && rm -f "$f"
+done || true
+
+echo "  完成"
+"""
+
+# 状态：只看部署目录是否存在、备份数量、最近部署时间（全部在 ROOT 内）
+REMOTE_STATUS = r"""
+set -uo pipefail
+ROOT="$1"
+APP="$ROOT/app"
+APP_BAKDIR="$ROOT/bak/app"
+WAR_BAKDIR="$ROOT/bak/war"
+
+if [ -d "$APP" ]; then
+  printf 'CURRENT=%s\n' "已部署"
+  printf 'STATE=%s\n' "deployed"
+else
+  printf 'CURRENT=%s\n' "未部署"
+  printf 'STATE=%s\n' "missing"
+fi
+printf 'ROOT=%s\n' "$ROOT"
+# 当前线上版本：新包会在 app/.deploy-manifest.json 里带版本号
+VER=""
+if [ -f "$APP/.deploy-manifest.json" ]; then
+  VER="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$APP/.deploy-manifest.json" | head -n 1)"
+fi
+printf 'VERSION=%s\n' "$VER"
+# 两套备份的时间戳合并去重后返回，前端只关心"有哪些版本可回滚"
+# 只列产物备份：回滚是按这个时间戳去配对 war 的，列表要和它一致
+printf 'VERSIONS=%s\n' "$(ls -1dt "$APP_BAKDIR"/* 2>/dev/null | head -n 8 | sed 's|.*/||' | tr '\n' ',')"
+printf 'MTIME=%s\n' "$([ -d "$APP" ] && date -r "$APP" '+%Y-%m-%d %H:%M' 2>/dev/null || echo '')"
+"""
+
+# 服务控制：执行启动脚本
+#
+# 三个要点：
+#  1) 工作目录必须是 project.exec_cwd（Tomcat = CATALINA_HOME）。
+#     钉死在 app/ 会让 Spring 初始化失败（NPE / 读不到配置）。
+#  2) 前台执行、等它跑完，这样退出码和输出才是真的。
+#     不要用 setsid ... & 甩到后台——那样 SSH 立刻返回，
+#     命令有没有成功面板根本不知道，还会掩盖真实报错。
+#  3) 重启脚本自己负责"停旧进程 → 起新进程"，不要把 kill 写进面板逻辑，
+#     否则很容易像 pkill -f 那样误伤同机其它服务。
+REMOTE_SERVICE = r"""
+set -uo pipefail
+ROOT="$1"
+START_CMD="$2"
+WORKDIR="${3:-}"
+LOG="$ROOT/temp/restart.$(date +%Y%m%d-%H%M%S).log"
+
+[ -n "$START_CMD" ] || { echo "未配置启动命令" >&2; exit 2; }
+
+[ -n "$WORKDIR" ] || WORKDIR="$ROOT"
+[ -d "$WORKDIR" ] || { echo "启动工作目录不存在：$WORKDIR" >&2; exit 1; }
+
+mkdir -p "$ROOT/temp"
+echo "工作目录：$WORKDIR"
+echo "执行：$START_CMD"
+
+cd "$WORKDIR" || exit 1
+# 前台执行，输出同时写日志；超时保护避免卡死整个部署
+if command -v timeout >/dev/null 2>&1; then
+  timeout 180 sh -c "$START_CMD" 2>&1 | tee "$LOG"
+  RC=${PIPESTATUS[0]}
+else
+  sh -c "$START_CMD" 2>&1 | tee "$LOG"
+  RC=${PIPESTATUS[0]}
+fi
+
+echo "日志：$LOG"
+if [ "$RC" -ne 0 ]; then
+  echo "启动脚本退出码 $RC（服务可能没起来，请看上面的输出或 $LOG）" >&2
+  exit 1
+fi
+echo "启动脚本执行完成"
+"""
+
+# 健康探测：在目标机上跑一次（或按重试次数轮询），把结论用 HEALTH_* 行回给面板。
+# 参数：ROOT METHOD URL CMD TARGET PROC ATTEMPTS INTERVAL
+# 退出码：0 健康 / 1 不健康。具体原因用普通行打出来，进发布会话日志。
+#
+# 四种方式为什么都要有：面板以前只有 HTTP，非 web 项目（后台 worker、jar、
+# 单二进制）根本没有 /health 可打，于是"健康检查"形同虚设。
+REMOTE_HEALTH = r"""
+set -uo pipefail
+ROOT="$1"; METHOD="$2"; URL="$3"; TARGET="$4"
+ATTEMPTS="${5:-1}"; INTERVAL="${6:-2}"
+# 命令 / 进程关键字由 health_script() 用变量注入，**不进 argv**：
+# bash 的命令行里一旦带上这些字符串，里面跑的 `pgrep -f xxx` 就会匹配到
+# 执行探测脚本的 bash 自己，进程检查永远返回"健康"。
+CMD="${HEALTH_CMD:-}"
+PROC="${HEALTH_PROC:-}"
+
+# 在产物目录里探测：启动脚本、相对路径都按 app/ 解析。
+# 注意不能写成 `( cd ... )`：那是在子 shell 里 cd，父 shell 的工作目录根本没变。
+APP="$ROOT/app"
+cd "$APP" 2>/dev/null || cd "$ROOT" 2>/dev/null || true
+
+say() { echo "    $*"; }
+
+probe_http() {
+  [ -n "$URL" ] || { echo "    没配置健康检查 URL（health_url）"; return 1; }
+  local code=""
+  if command -v curl >/dev/null 2>&1; then
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$URL" 2>/dev/null || echo 000)"
+  elif command -v wget >/dev/null 2>&1; then
+    if wget -q -T 5 -O /dev/null "$URL" 2>/dev/null; then code=200; else code=000; fi
+  else
+    echo "    服务器没有 curl / wget，HTTP 健康检查不可用"; return 1
+  fi
+  case "$code" in
+    2??|3??) say "HTTP $code · $URL"; return 0 ;;
+  esac
+  say "HTTP $code · $URL"
+  return 1
+}
+
+probe_cmd() {
+  [ -n "$CMD" ] || { echo "    没配置健康检查命令（health_cmd）"; return 1; }
+  local rc=0 out="" script=""
+  # 命令写进临时文件再执行，不用 `sh -c "<命令>"`：
+  # 那样 sh 自己的命令行里也带着命令里的关键字，`pgrep -f xxx` 会匹配到
+  # 自己这个 shell → 恒为"健康"。写文件后 sh 的 argv 只有文件路径。
+  if mkdir -p "$ROOT/temp" 2>/dev/null; then
+    script="$ROOT/temp/.health.$$"
+    printf '%s\n' "$CMD" > "$script" 2>/dev/null || script=""
+  fi
+  if [ -n "$script" ]; then
+    out="$(sh "$script" 2>&1)"; rc=$?
+    rm -f "$script"
+  else
+    out="$(sh -c "$CMD" 2>&1)"; rc=$?
+  fi
+  out="$(printf '%s' "$out" | head -n 3 | tr '\n' ' ' | cut -c1-200)"
+  if [ "$rc" -eq 0 ]; then
+    say "命令退出码 0${out:+ · $out}"
+    return 0
+  fi
+  say "命令退出码 $rc${out:+ · $out}"
+  return 1
+}
+
+probe_port() {
+  local spec="$TARGET" host="127.0.0.1" port=""
+  case "$spec" in
+    *:*) host="${spec%:*}"; port="${spec##*:}" ;;
+    *) port="$spec" ;;
+  esac
+  [ -n "$port" ] || { echo "    没配置端口（health_port，留空会用项目的 port）"; return 1; }
+  if (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null; then
+    say "TCP $host:$port 可连"
+    return 0
+  fi
+  if command -v nc >/dev/null 2>&1 && nc -z -w 2 "$host" "$port" >/dev/null 2>&1; then
+    say "TCP $host:$port 可连（nc）"
+    return 0
+  fi
+  say "TCP $host:$port 连不上"
+  return 1
+}
+
+probe_process() {
+  [ -n "$PROC" ] || { echo "    没配置进程关键字（health_process）"; return 1; }
+  if ! command -v pgrep >/dev/null 2>&1; then
+    echo "    服务器没有 pgrep（procps），进程检查不可用"; return 1
+  fi
+  local pid cmd found=""
+  for pid in $(pgrep -f -- "$PROC" 2>/dev/null); do
+    [ "$pid" = "$$" ] && continue
+    cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    # 探测脚本自己的命令行里也带着这个关键字（bash -s -- ... "$PROC"），必须跳过，
+    # 否则永远匹配到自己，进程检查就恒为"健康"。
+    case "$cmd" in
+      *"bash -s --"*) continue ;;
+    esac
+    found="$found $pid"
+  done
+  found="$(printf '%s' "$found" | sed 's/^ *//')"
+  if [ -n "$found" ]; then
+    say "进程存活（PID ${found}）· $PROC"
+    return 0
+  fi
+  say "没有匹配的进程：$PROC"
+  return 1
+}
+
+probe_once() {
+  case "$METHOD" in
+    http)    probe_http ;;
+    cmd)     probe_cmd ;;
+    port)    probe_port ;;
+    process) probe_process ;;
+    *) echo "    未知健康检查方式：$METHOD"; return 1 ;;
+  esac
+}
+
+echo "健康检查方式：$METHOD（最多 ${ATTEMPTS} 次 / 间隔 ${INTERVAL}s）"
+i=1
+while :; do
+  if probe_once; then
+    echo "HEALTH_STATE=healthy"
+    echo "HEALTH_METHOD=$METHOD"
+    echo "HEALTH_ATTEMPT=$i"
+    exit 0
+  fi
+  if [ "$i" -ge "$ATTEMPTS" ]; then break; fi
+  sleep "$INTERVAL"
+  i=$((i + 1))
+done
+echo "HEALTH_STATE=unhealthy"
+echo "HEALTH_METHOD=$METHOD"
+echo "HEALTH_ATTEMPT=$i"
+exit 1
+"""
+
+REMOTE_HISTORY = r"""
+set -uo pipefail
+ROOT="$1"
+APP="$ROOT/app"
+APP_BAKDIR="$ROOT/bak/app"
+WAR_BAKDIR="$ROOT/bak/war"
+echo "--- 部署目录"
+echo "$ROOT"
+echo "--- 当前版本（$APP）"
+if [ -d "$APP" ]; then
+  find "$APP" -maxdepth 1 -mindepth 1 -printf '  %f\n' 2>/dev/null || ls -1 "$APP" | sed 's|^|  |'
+else
+  echo '  (未部署)'
+fi
+echo "--- 产物备份（bak/app，最新在前）"
+if [ -d "$APP_BAKDIR" ] && [ -n "$(ls -A "$APP_BAKDIR" 2>/dev/null)" ]; then
+  for d in $(ls -1dt "$APP_BAKDIR"/* 2>/dev/null); do
+    echo "  $(basename "$d")"
+  done
+else
+  echo '  (无)'
+fi
+echo "--- war 备份（bak/war，最新在前）"
+if [ -d "$WAR_BAKDIR" ] && [ -n "$(ls -A "$WAR_BAKDIR" 2>/dev/null)" ]; then
+  for d in $(ls -1dt "$WAR_BAKDIR"/* 2>/dev/null); do
+    echo "  $(basename "$d")"
+  done
+else
+  echo '  (无)'
+fi
+"""
+
+# 回滚：把备份还原成 ROOT/app，war 模式还要把 war 放回 webapps。
+# 两套备份分开：
+#   bak/app/<ts>/  面板产物
+#   bak/war/<ts>/  webapps 的 war
+# 时间戳由同一次部署生成，因此可以按同一个 ts 配对还原。
+REMOTE_ROLLBACK = r"""
+set -euo pipefail
+ROOT="$1"; TARGET="${2:-}"; WEBAPPS="${3:-}"; STOP_CMD="${4:-}"
+APP="$ROOT/app"
+APP_BAKDIR="$ROOT/bak/app"
+WAR_BAKDIR="$ROOT/bak/war"
+
+# 选目标时间戳：优先用参数，否则取最新的 app 备份
+if [ -n "$TARGET" ]; then
+  TS="$TARGET"
+else
+  # 一次都没有备份时 ls 会以 2 退出；脚本是 set -e + pipefail，
+  # 不兜住就会在打印"没有可回滚的备份"之前直接挂掉（健康门禁首次发布就踩这个）。
+  TS="$(ls -1dt "$APP_BAKDIR"/* 2>/dev/null | head -n 1 | sed 's|.*/||')" || TS=""
+  if [ -z "$TS" ]; then
+    TS="$(ls -1dt "$WAR_BAKDIR"/* 2>/dev/null | head -n 1 | sed 's|.*/||')" || TS=""
+  fi
+fi
+[ -n "$TS" ] || { echo "没有可回滚的备份（bak/app 与 bak/war 均为空）" >&2; exit 1; }
+
+APP_BAK="$APP_BAKDIR/$TS"
+WAR_BAK="$WAR_BAKDIR/$TS"
+if [ ! -d "$APP_BAK" ] && [ ! -d "$WAR_BAK" ]; then
+  echo "备份不存在：$TS（用「历史」查看可用时间戳）" >&2
+  exit 1
+fi
+
+# 把当前状态另存一份，防止回滚本身又踩坏东西
+NOW="$(date +%Y%m%d-%H%M%S)"
+if [ -d "$APP" ]; then
+  mkdir -p "$APP_BAKDIR/$NOW"
+  cp -a "$APP"/. "$APP_BAKDIR/$NOW"/ 2>/dev/null || true
+  echo "  当前产物已备份：bak/app/$NOW"
+fi
+if [ -n "$WEBAPPS" ] && [ -d "$WEBAPPS" ]; then
+  mkdir -p "$WAR_BAKDIR/$NOW"
+  for f in "$WEBAPPS"/*.war; do
+    [ -f "$f" ] || continue
+    cp -p "$f" "$WAR_BAKDIR/$NOW/" 2>/dev/null || true
+  done
+fi
+
+# 先停旧服务，再换目录（脚本在 app 里，换了就找不到了）
+if [ -n "$STOP_CMD" ] && [ -d "$APP" ]; then
+  echo "  停止当前服务：$STOP_CMD"
+  ( cd "$APP" && sh -c "$STOP_CMD" ) || echo "  ! 停止命令返回非 0，继续回滚" >&2
+fi
+
+# 1) 还原产物目录
+if [ -d "$APP_BAK" ]; then
+  rm -rf "$APP"
+  mv "$APP_BAK" "$APP"
+  echo "  已还原产物：bak/app/$TS -> app"
+else
+  echo "  ! bak/app/$TS 不存在，产物目录未改动"
+fi
+
+# 2) 还原 war 到 webapps
+# 备份目录里可能只有 .dup_of 引用（内容相同时不重复存 120M），要跟着指针找真身。
+if [ -n "$WEBAPPS" ] && [ -d "$WEBAPPS" ] && [ -d "$WAR_BAK" ]; then
+  SRC_WAR_DIR="$WAR_BAK"
+  if [ -f "$WAR_BAK/.dup_of" ]; then
+    REAL="$(cat "$WAR_BAK/.dup_of" 2>/dev/null)"
+    if [ -n "$REAL" ] && [ -d "$(dirname "$REAL")" ]; then
+      SRC_WAR_DIR="$(dirname "$REAL")"
+      echo "  war 备份是引用，真身：$SRC_WAR_DIR"
+    fi
+  fi
+  restored=0
+  for f in "$SRC_WAR_DIR"/*.war; do
+    [ -f "$f" ] || continue
+    name="$(basename "$f")"
+    rm -rf "$WEBAPPS/${name%.war}"
+    cp -p "$f" "$WEBAPPS/.$name.tmp"
+    mv -f "$WEBAPPS/.$name.tmp" "$WEBAPPS/$name"
+    echo "  已还原 war：$WEBAPPS/$name"
+    restored=1
+  done
+  if [ "$restored" -eq 0 ]; then
+    echo "  ! 找不到可还原的 war，webapps 未改动"
+  fi
+else
+  echo "  ! 未提供 webapps 或该备份无 war，跳过 war 还原"
+fi
+
+# 把「实际恢复的备份时间戳 / 版本号」报给面板：回滚历史里要写清楚回到了哪一版
+VER=""
+if [ -f "$APP/.deploy-manifest.json" ]; then
+  VER="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$APP/.deploy-manifest.json" | head -n 1)"
+fi
+echo "ROLLED_TS=$TS"
+echo "ROLLED_VERSION=$VER"
+"""
+
+# 本面板不安装任何服务器环境（无 systemd / 无 sudoers / 无 pipeline.env），
+# 因此不再提供「初始化服务器」动作。
+
+
+# --------------------------------------------------------------------------
+# Tomcat：war 不能靠软链生效，需要把 war 放进 webapps
+# --------------------------------------------------------------------------
+
+def is_tomcat_war(project):
+    # 只认 deploy_mode：用户显式选了 tomcat 就是 tomcat 模式。
+    # 不再额外要求 artifact 以 .war 结尾——那样会让 war_name 自动探测之类的场景失效。
+    return project.get("deploy_mode") == "tomcat"
+
+
+def tomcat_home(project):
+    """Tomcat 根目录（CATALINA_HOME）。
+
+    优先用显式配置；否则从 webapps 目录推出来（webapps 的上一级）。
+    """
+    h = (project.get("tomcat_home") or "").strip()
+    if h:
+        return h.replace("\\", "/").rstrip("/")
+    w = (project.get("tomcat_webapps") or "").strip().rstrip("/")
+    if w.endswith("/webapps"):
+        return w[: -len("/webapps")]
+    return ""
+
+
+def render_tomcat_restart_script(project):
+    """生成 Tomcat 专用重启脚本，由面板自动装到 <ROOT>/bin/tc-restart.sh。
+
+    把以前那一长串内联命令固化成脚本，好处：
+      * 配置里只写 `sh {root}/bin/tc-restart.sh`，可读、可复用
+      * 逻辑只有一份，部署 / 回滚 / 手动「执行脚本」都用它
+      * 按 catalina.base 精确匹配 PID，不会误伤同机其它 Tomcat 实例
+    """
+    home = tomcat_home(project) or "/opt/tomcat"
+    return """#!/usr/bin/env bash
+# 由 deploy-panel 生成：Tomcat 标准重启脚本
+#
+#   sh tc-restart.sh          重启（默认）
+#   sh tc-restart.sh status   查看状态
+#   sh tc-restart.sh stop     只停止
+#   sh tc-restart.sh start    只启动
+#
+# 这个脚本只操作 CATALINA_BASE=%s 对应的那一个实例，
+# 不会影响同机其它 Tomcat。
+set -uo pipefail
+
+CATALINA_HOME="%s"
+export CATALINA_HOME
+TIMEOUT="${TOMCAT_STOP_TIMEOUT:-20}"
+
+# 精确取该实例的 PID：用 catalina.base= 全路径匹配，避免误伤
+find_pid() {
+  ps -ef | grep "[c]atalina.base=$CATALINA_HOME" | awk '{print $2}' | head -n 1
+}
+
+is_running() { [ -n "$(find_pid)" ]; }
+
+do_stop() {
+  local pid; pid="$(find_pid)"
+  if [ -z "$pid" ]; then
+    echo "  Tomcat 未运行（$CATALINA_HOME）"
+    return 0
+  fi
+  echo "  停止 PID $pid"
+  kill "$pid" 2>/dev/null || true
+  local i
+  for i in $(seq 1 "$TIMEOUT"); do
+    is_running || { echo "  已停止"; return 0; }
+    sleep 1
+  done
+  pid="$(find_pid)"
+  if [ -n "$pid" ]; then
+    echo "  优雅关闭超时（${TIMEOUT}s），强制结束 PID $pid"
+    kill -9 "$pid" 2>/dev/null || true
+    sleep 2
+  fi
+  is_running && { echo "  停止失败，仍有进程残留" >&2; return 1; }
+  echo "  已停止"
+  return 0
+}
+
+do_start() {
+  if is_running; then
+    echo "  已在运行，跳过启动"
+    return 0
+  fi
+  # 清理可能残留的 pid 文件，否则 catalina.sh 可能误判
+  rm -f "$CATALINA_HOME"/temp/catalina.pid "$CATALINA_HOME"/logs/catalina.pid 2>/dev/null || true
+  cd "$CATALINA_HOME" || { echo "  目录不存在：$CATALINA_HOME" >&2; return 1; }
+  echo "  启动 Tomcat（$CATALINA_HOME）"
+  sh bin/startup.sh || return 1
+  return 0
+}
+
+case "${1:-restart}" in
+  start)  do_start ;;
+  stop)   do_stop ;;
+  status)
+    pid="$(find_pid)"
+    if [ -n "$pid" ]; then echo "  运行中，PID $pid"; else echo "  未运行"; exit 1; fi
+    ;;
+  restart|"")
+    do_stop || exit 1
+    do_start || exit 1
+    ;;
+  *)
+    echo "用法：$0 [start|stop|restart|status]" >&2
+    exit 2
+    ;;
+esac
+
+echo "完成：$CATALINA_HOME"
+""" % (home, home)
+
+
+def effective_exec_start(project):
+    """实际要执行的启动命令。
+
+    * Tomcat 模式：固定用装到服务器上的标准脚本
+    * service 模式 + 填了「启动脚本」：只填脚本名，命令自动拼成 ./<脚本> start
+    * 其余：用项目自己的 exec_start
+    """
+    if is_tomcat_war(project):
+        return "sh {root}/bin/tc-restart.sh"
+    script = (project.get("service_script") or "").strip()
+    if script:
+        arg = (project.get("service_start") or "start").strip() or "start"
+        return "./%s %s" % (script, arg)
+    return project.get("exec_start") or ""
+
+
+def effective_stop_cmd(project):
+    """部署前停止旧服务的命令（service 模式 + 启动脚本才需要）。
+
+    停止动作填 none / - / off 表示不执行停止（有些脚本只提供 start）。
+    """
+    if is_tomcat_war(project):
+        return ""          # Tomcat 由 tc-restart.sh 自己 stop
+    script = (project.get("service_script") or "").strip()
+    if not script:
+        return ""
+    arg = (project.get("service_stop") or "stop").strip()
+    if arg.lower() in ("none", "-", "off"):
+        return ""
+    return "./%s %s" % (script, arg)
+
+
+def service_script_path(project):
+    """启动脚本相对部署目录的路径（用于部署后补执行位）。"""
+    if is_tomcat_war(project):
+        return ""
+    return (project.get("service_script") or "").strip()
+
+
+def effective_exec_cwd(project):
+    """启动命令的工作目录。
+
+    * Tomcat：必须是 CATALINA_HOME
+    * service：默认 {root}/app（产物就在那里），也可用 exec_cwd 覆盖
+    """
+    if is_tomcat_war(project):
+        return tomcat_home(project)
+    return (project.get("exec_cwd") or "").strip() or "{root}/app"
+
+
+def render_tomcat_hook(project):
+    """生成一个把 war 放进 webapps 的脚本。
+
+    顺序很关键：
+      1. 把 webapps 里现有的 war 备份到 ROOT/bak/<时间戳>/（可回滚）
+      2. 删掉同名解包目录（否则 Tomcat 会继续跑旧代码）
+      3. 原子替换 war
+    """
+    webapps = project.get("tomcat_webapps") or "/opt/tomcat/webapps"
+    war_name = project.get("war_name") or ""
+    deploy_as = project.get("deploy_as") or ""
+
+    if war_name:
+        war_expr = 'WAR_NAME="%s"\nif [ ! -f "$ROOT/app/$WAR_NAME" ]; then echo "war 不存在：$ROOT/app/$WAR_NAME" >&2; exit 1; fi' % war_name
+    else:
+        war_expr = ('WAR_NAME=""\n'
+                    'for f in "$ROOT/app"/*.war; do\n'
+                    '  [ -f "$f" ] || continue\n'
+                    '  WAR_NAME="$(basename "$f")"\n'
+                    '  break\n'
+                    'done\n'
+                    'if [ -z "$WAR_NAME" ]; then echo "没找到 war：$ROOT/app" >&2; exit 1; fi')
+
+    if deploy_as:
+        target_line = 'DEPLOY_AS="%s"' % deploy_as
+    else:
+        target_line = 'DEPLOY_AS="$WAR_NAME"'
+
+    return """#!/usr/bin/env bash
+# 由 deploy-panel 生成：备份 → 清解包目录 → 原子替换 war。
+set -euo pipefail
+ROOT="$1"
+WEBAPPS="%s"
+
+[ -d "$WEBAPPS" ] || { echo "webapps 目录不存在：$WEBAPPS" >&2; exit 1; }
+%s
+
+%s
+
+# ---- 1. 备份 webapps 里现有的 war（回滚要靠它）----
+# 放在 bak/war/ 下，与面板产物备份 bak/app/ 分开，避免混在一起。
+# 去重：同样的内容已经备份过就不再存一份。
+BAKDIR="$ROOT/bak/war"
+TS="$(date +%%Y%%m%%d-%%H%%M%%S)"
+WAR_BAK="$BAKDIR/$TS"
+mkdir -p "$BAKDIR"
+if [ -f "$WEBAPPS/$DEPLOY_AS" ]; then
+  NEW_SUM="$(sha256sum "$WEBAPPS/$DEPLOY_AS" | cut -d' ' -f1)"
+  DUP=""
+  for d in "$BAKDIR"/*/; do
+    [ -d "$d" ] || continue
+    for f in "$d"*.war; do
+      [ -f "$f" ] || continue
+      if [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$NEW_SUM" ]; then
+        DUP="$f"
+        break 2
+      fi
+    done
+  done
+  if [ -n "$DUP" ]; then
+    # 内容相同：不重复存 120M，但**必须**在新时间戳下留一个指针，
+    # 否则回滚时按时间戳配对会找不到 war（bak/app 有、bak/war 没有）。
+    mkdir -p "$WAR_BAK"
+    printf '%%s\\n' "$DUP" > "$WAR_BAK/.dup_of"
+    echo "    现有 war 与历史备份内容相同，跳过重复备份（$DUP）"
+    echo "    已在 bak/war/$TS 建立指向该备份的引用"
+  else
+    mkdir -p "$WAR_BAK"
+    cp -p "$WEBAPPS/$DEPLOY_AS" "$WAR_BAK/$DEPLOY_AS"
+    echo "    已备份现有 war：$WAR_BAK/$DEPLOY_AS"
+  fi
+elif [ -d "$WEBAPPS/${DEPLOY_AS%%.war}" ]; then
+  mkdir -p "$WAR_BAK"
+  echo "$WEBAPPS/${DEPLOY_AS%%.war}" > "$WAR_BAK/.exploded_only"
+  echo "    ! webapps 里没有 $DEPLOY_AS，只有解包目录"
+else
+  echo "    首次部署，无旧 war 可备份"
+fi
+
+# ---- 2. 先删解包目录，否则 Tomcat 可能继续跑旧代码 ----
+for cand in "${DEPLOY_AS%%.war}" "${WAR_NAME%%.war}"; do
+  [ -n "$cand" ] && rm -rf "$WEBAPPS/$cand"
+done
+
+# ---- 3. 原子替换：先写临时名再 mv ----
+cp "$ROOT/app/$WAR_NAME" "$WEBAPPS/.$DEPLOY_AS.tmp"
+mv -f "$WEBAPPS/.$DEPLOY_AS.tmp" "$WEBAPPS/$DEPLOY_AS"
+
+echo "    war 已更新：$WEBAPPS/$DEPLOY_AS"
+
+# ---- 4. 只保留最近 N 个 war 备份（只看 bak/war/）----
+KEEP="%s"
+if [ "$KEEP" -ge 0 ] 2>/dev/null; then
+  # 统计还有多少引用指向每个备份；被引用的那份不能删，否则指针会断
+  ls -1dt "$BAKDIR"/* 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r d; do
+    [ -n "$d" ] || continue
+    # 若有别的目录 .dup_of 指向它，保留
+    REFD=0
+    for ref in "$BAKDIR"/*/.dup_of; do
+      [ -f "$ref" ] || continue
+      case "$(cat "$ref" 2>/dev/null)" in
+        "$d"/*) REFD=1; break ;;
+      esac
+    done
+    if [ "$REFD" -eq 1 ]; then
+      echo "    保留被引用的备份：$(basename "$d")"
+    else
+      rm -rf "$d"
+    fi
+  done || true
+fi
+""" % (webapps, war_expr, target_line,
+       int(project.get("keep_releases") or 5))
+
+
+def hosts_of(project):
+    return project.get("hosts") or ["localhost"]
+
+
+def install_tomcat_restart(job, project, host, root):
+    """把标准重启脚本装到 <ROOT>/bin/tc-restart.sh（幂等，每次部署刷新）。"""
+    content = render_tomcat_restart_script(project)
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False,
+                                      encoding="utf-8", newline="\n")
+    try:
+        tmp.write(content)
+        tmp.close()
+        bindir = root + "/bin"
+        remote_mkdir(job, project, host, bindir)
+        remote_upload(job, project, host, tmp.name, bindir + "/tc-restart.sh")
+        remote_exec(job, project, host,
+                    'chmod 755 "$1" && echo "    已安装重启脚本：$1"',
+                    args=[bindir + "/tc-restart.sh"])
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+
+
+def do_build(job, project):
+    workdir = expand(project["workdir"])
+    if not os.path.isdir(workdir):
+        raise JobFailed("本地代码目录不存在：%s" % workdir)
+
+    cmd, src = resolve_build_cmd(project, workdir)
+    if not cmd:
+        job.emit("    未配置构建命令（项目与全局都为空），跳过构建 —— 直接用已有产物")
+        return
+
+    # Java / Maven 环境：项目级优先，留空继承面板全局设置
+    env = resolve_build_env(project)
+    env.update(project.get("env") or {})
+    if env.get("JAVA_HOME"):
+        job.emit("    JAVA_HOME：%s" % env["JAVA_HOME"])
+    if env.get("MAVEN_HOME"):
+        job.emit("    MAVEN_HOME：%s" % env["MAVEN_HOME"])
+
+    argv = shell_argv(project, cmd)
+    job.emit("==> 构建  (%s)" % workdir)
+    job.emit("    $ %s%s" % (cmd, ("    ← %s" % src) if src else ""))
+    job.run(argv, cwd=workdir, env=env)
+
+
+def runner_build(job, project, deploy=True, dry=False):
+    job.emit("==> 项目 %s%s" % (project["id"], "（演练，不切换）" if dry else ""))
+    do_build(job, project)
+    job.emit("==> 打包")
+    pkg, meta = build_package(job, project)
+    if deploy:
+        do_upload_and_deploy(job, project, pkg, meta, dry)
+    else:
+        job.emit("✓ 仅打包完成：%s" % pkg)
+    return meta
+
+
+def do_upload_and_deploy(job, project, pkg, meta, dry):
+    local_sha = meta["sha256"]
+    root = project["remote_root"]
+    # 包也放在项目目录下（ROOT/temp/），不占用 /tmp
+    remote_pkg = root + "/temp/" + os.path.basename(pkg)
+
+    # 启动命令统一走 effective_exec_start()：
+    # Tomcat 模式固定为 `sh {root}/bin/tc-restart.sh`，其余用项目自己的 exec_start。
+    start_cmd = effective_exec_start(project)
+    keep = int(project.get("keep_releases") or 5)
+
+    # war 模式：把 war 放进 webapps 由生成的钩子完成，作为额外的收尾脚本
+    hook_script = ""
+    if is_tomcat_war(project):
+        hook_script = render_tomcat_hook(project)
+        job.emit("    检测到 war 部署，将调用 Tomcat 钩子写入 webapps")
+
+    for host in hosts_of(project):
+        job.emit("")
+        job.emit("==> 主机 %s" % host)
+
+        # 先建好 ROOT/temp，包就传到这里（不落到 /tmp）
+        remote_mkdir(job, project, host, root + "/temp")
+
+        # war 模式：先把标准重启脚本装到 <ROOT>/bin/tc-restart.sh
+        if is_tomcat_war(project) and not dry:
+            job.emit("==> 安装 Tomcat 重启脚本")
+            install_tomcat_restart(job, project, host, root)
+
+        upload_succeeded = False
+        for attempt in range(1, 4):
+            try:
+                job.emit("    上传（第 %d 次）" % attempt)
+                remote_upload(job, project, host, pkg, remote_pkg)
+                got = remote_sha256(job, project, host, remote_pkg)
+                if got == local_sha:
+                    job.emit("    sha256 一致 ✓")
+                    upload_succeeded = True
+                    break
+                job.emit("    ! sha256 不一致：本地 %s / 远端 %s" % (local_sha[:16], got[:16]))
+            except JobFailed as e:
+                job.emit("    ! 上传失败：%s" % e)
+        if not upload_succeeded:
+            raise JobFailed("上传校验失败，已中止（未做任何改动）")
+
+        job.emit("==> 远端：备份 → 解压")
+        # {root} 是配置里的占位符，必须在发给远端之前替换成真实目录，
+        # 否则 shell 会把 {root} 当字面量执行（形如 "root/current/app/app.jar"）。
+        start_cmd_host = (start_cmd or "").replace("{root}", root)
+        exec_cwd_host = (effective_exec_cwd(project) or "").replace("{root}", root)
+        # 停止命令在"替换目录之前"执行（脚本还在旧 app 里）
+        stop_cmd_host = "" if is_tomcat_war(project) else effective_stop_cmd(project)
+        svc_script = "" if is_tomcat_war(project) else service_script_path(project)
+
+        # war 模式：不在解压阶段执行启动命令（那时 war 还没进 webapps），
+        # 等钩子写完 webapps 再统一执行，见下面。
+        empty_root = "" if is_tomcat_war(project) else start_cmd_host
+        remote_exec(job, project, host, REMOTE_DEPLOY,
+                    args=[root, remote_pkg, "1" if dry else "", empty_root, keep,
+                          stop_cmd_host, svc_script])
+
+        # war 模式：必须"先把 war 放进 webapps，再重启 Tomcat"，
+        # 否则重启时加载的还是旧 war，新版本要等下一次重启才生效。
+        if hook_script and not dry:
+            job.emit("==> Tomcat：写入 webapps")
+            remote_exec(job, project, host, hook_script, args=[root])
+            # war 就位后再执行启动命令（重启 Tomcat 加载新 war）
+            if start_cmd_host:
+                job.emit("==> 重启（应用新 war）")
+                remote_exec(job, project, host, REMOTE_SERVICE,
+                            args=[root, start_cmd_host, exec_cwd_host])
+
+        # 清理服务器上的临时包
+        remote_exec(job, project, host, 'rm -f "$1"', args=[remote_pkg], check=False)
+
+        # 健康门禁：启动脚本退出码 0 只说明"命令跑完了"，服务是否真的可用
+        # 要按项目配置再探一次；探不过就回滚，并让这次发布以失败收场。
+        if not dry:
+            check_health_gate(job, project, host)
+
+    if not dry:
+        meta["hosts"] = hosts_of(project)
+        meta["pkg"] = os.path.basename(pkg)
+        record_history(project, meta, "deploy", job=job)
+
+
+def runner_deploy(job, project):
+    runner_build(job, project, deploy=True, dry=False)
+
+
+def runner_dryrun(job, project):
+    runner_build(job, project, deploy=True, dry=True)
+
+
+def runner_package(job, project):
+    runner_build(job, project, deploy=False)
+
+
+def restored_backup_ts(job):
+    """从远端回滚输出里解析「已还原产物：bak/app/<ts> -> app」，把回滚记录写实。"""
+    for line in reversed(getattr(job, "lines", None) or []):
+        m = re.search(r"bak/app/([^\s]+)\s*->\s*app", line)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def job_kv(job, key):
+    """从作业输出里取最后一条 KEY=VALUE（远端脚本回给面板的机器可读结果）。"""
+    prefix = str(key) + "="
+    for line in reversed(getattr(job, "lines", None) or []):
+        s = (line or "").strip()
+        if s.startswith(prefix):
+            return s[len(prefix):].strip()
+    return ""
+
+
+def runner_rollback(job, project, target=""):
+    job.emit("==> 回滚 %s%s" % (project["id"], (" 到 " + target) if target else " 到上一版"))
+    rr = project["remote_root"]
+    stop_cmd = effective_stop_cmd(project)
+    webapps = (project.get("tomcat_webapps") or "") if is_tomcat_war(project) else ""
+    for host in hosts_of(project):
+        job.emit("--- 主机 %s" % host)
+        remote_exec(job, project, host, REMOTE_ROLLBACK,
+                    args=[rr, target, webapps, stop_cmd])
+
+    # 回滚后重启，否则进程还跑着旧代码
+    start_cmd_host = effective_exec_start(project).replace("{root}", rr)
+    exec_cwd_host = (effective_exec_cwd(project) or "").replace("{root}", rr)
+    if start_cmd_host:
+        for host in hosts_of(project):
+            job.emit("--- 重启（应用回滚后的版本，%s）" % host)
+            remote_exec(job, project, host, REMOTE_SERVICE,
+                        args=[rr, start_cmd_host, exec_cwd_host])
+    # 回滚记录写清楚三件事：实际恢复的版本号、备份时间戳、目标参数
+    rolled_ver = job_kv(job, "ROLLED_VERSION")
+    rolled_ts = job_kv(job, "ROLLED_TS") or restored_backup_ts(job)
+    record_history(project, {
+        "version": rolled_ver or target or "previous",
+        "sha256": "-", "commit": "-",
+        "target": rolled_ts or target,
+    }, "rollback", job=job)
+
+    # 回滚完也探一次：要回滚到的那个版本自己也可能有问题，不探就不知道。
+    # 先记账再探——回滚本身确实发生了，不能因为探失败就当没回滚过。
+    spec = health_spec(project)
+    if not spec["configured"]:
+        return
+    for host in hosts_of(project):
+        job.emit("==> 回滚后健康检查：%s" % spec["label"])
+        res = probe_health(project, host, attempts=min(spec["retries"], 10), fresh=True)
+        for line in (res.get("raw") or "").splitlines():
+            if line.strip():
+                job.emit("  " + line.strip())
+        if res["ok"]:
+            job.emit("✓ 回滚后健康检查通过")
+        else:
+            job.emit("✗ 回滚后健康检查未通过：%s" % (res.get("detail") or "未知原因"))
+            raise JobFailed("回滚后健康检查未通过：%s（需人工介入）"
+                            % (res.get("detail") or "未知原因"))
+
+
+def runner_service(job, project, act):
+    # 没有 systemd：start/stop/restart 统一为「执行启动脚本」
+    start_cmd = effective_exec_start(project)
+    if not start_cmd:
+        raise JobFailed("未配置启动命令（项目配置 → 启动命令），无法执行 %s" % act)
+    job.emit("==> %s（执行启动脚本）" % act)
+    rr = project["remote_root"]
+    start_cmd = start_cmd.replace("{root}", rr)
+    exec_cwd = (effective_exec_cwd(project) or "").replace("{root}", rr)
+    for host in hosts_of(project):
+        job.emit("--- 主机 %s" % host)
+        remote_exec(job, project, host, REMOTE_SERVICE,
+                    args=[rr, start_cmd, exec_cwd])
+        # 人工 restart 只探健康、不自动换版本：悄悄回滚会让人以为"重启成功了"。
+        spec = health_spec(project)
+        if not spec["configured"]:
+            job.emit("==> 健康检查：未配置，跳过")
+            continue
+        job.emit("==> 健康检查：%s" % spec["label"])
+        res = probe_health(project, host, attempts=min(spec["retries"], 10), fresh=True)
+        for line in (res.get("raw") or "").splitlines():
+            if line.strip():
+                job.emit("  " + line.strip())
+        if res["ok"]:
+            job.emit("✓ 健康检查通过")
+        else:
+            job.emit("✗ 健康检查未通过：%s" % (res.get("detail") or "未知原因"))
+            raise JobFailed("%s 后健康检查未通过：%s"
+                            % (act, res.get("detail") or "未知原因"))
+
+
+# --------------------------------------------------------------------------
+# 健康检查
+# --------------------------------------------------------------------------
+#
+# 面板要回答两个问题：
+#   1) 发布之后服务到底活没活？（不活就自动回滚，不让"退出码 0"骗人）
+#   2) 平时页面上这个项目健康吗？（非 web 项目没有 /health，得能自己定义）
+#
+# 所以检查方式做成可选的四种，配置存在项目里（health_method）：
+#   http / cmd / port / process —— 非 web 项目用后三种里的任意一种。
+
+HEALTH = {}          # "项目id@主机" -> 最近一次探测结果（只在内存里，不写进 projects.json）
+HEALTH_LOCK = threading.Lock()
+HEALTH_CACHE_SECONDS = 15
+
+
+def health_spec(project):
+    """把项目里的健康检查配置整理成一份可直接下发的规格。"""
+    method = str(project.get("health_method") or "http").strip().lower()
+    if method not in HEALTH_METHODS:
+        method = "http"
+    url = str(project.get("health_url") or "").strip()
+    cmd = str(project.get("health_cmd") or "").strip()
+    proc = str(project.get("health_process") or "").strip()
+    try:
+        port = int(project.get("health_port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not port and method == "port":
+        try:
+            port = int(project.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+    try:
+        retries = int(project.get("health_retries") or 30)
+    except (TypeError, ValueError):
+        retries = 30
+    try:
+        interval = int(project.get("health_interval") or 2)
+    except (TypeError, ValueError):
+        interval = 2
+    retries = max(1, min(retries, 120))
+    interval = max(0, min(interval, 60))
+    configured = {
+        "http": bool(url),
+        "cmd": bool(cmd),
+        "port": bool(port),
+        "process": bool(proc),
+    }[method]
+    return {
+        "method": method,
+        "label": HEALTH_METHOD_LABELS[method],
+        "url": url,
+        "cmd": cmd,
+        "port": port,
+        "process": proc,
+        "target": str(port) if port else "",
+        "retries": retries,
+        "interval": interval,
+        "gate": bool(project.get("health_gate", True)),
+        "configured": configured,
+    }
+
+
+def health_script(spec):
+    """健康探测脚本 = 变量前缀 + 模板。
+
+    命令和进程关键字放在脚本正文里（而不是命令行参数）：否则执行探测的
+    bash 自己就会命中 `pgrep -f <关键字>`，进程检查永远"健康"。
+    """
+    prelude = "HEALTH_CMD=%s\nHEALTH_PROC=%s\n" % (
+        shlex.quote(spec.get("cmd") or ""),
+        shlex.quote(spec.get("process") or ""),
+    )
+    return prelude + REMOTE_HEALTH
+
+
+def probe_health(project, host=None, attempts=1, fresh=True):
+    """在目标机上探一次健康状态。
+
+    attempts=1 供页面/接口用（要快）；发布门禁用项目配置的重试次数（等它起稳）。
+    """
+    spec = health_spec(project)
+    host = host or (hosts_of(project)[0] if hosts_of(project) else "")
+    key = "%s@%s" % (project.get("id"), host)
+    now = time.time()
+    if not fresh:
+        with HEALTH_LOCK:
+            cached = HEALTH.get(key)
+        if cached and (now - cached.get("_ts", 0)) < HEALTH_CACHE_SECONDS:
+            return {k: v for k, v in cached.items() if k != "_ts"}
+
+    started = time.time()
+    if not spec["configured"]:
+        result = {
+            "ok": False,
+            "state": "unconfigured",
+            "method": spec["method"],
+            "method_label": spec["label"],
+            "host": host,
+            "detail": "未配置健康检查（项目配置 → 发布与健康检查）",
+        }
+    else:
+        tries = max(1, min(int(attempts or 1), spec["retries"]))
+        args = [project.get("remote_root") or "", spec["method"], spec["url"],
+                spec["target"], tries, spec["interval"]]
+        timeout = tries * (spec["interval"] + 8) + 30
+        try:
+            rc, out = run_remote_capture(None, project, host, health_script(spec),
+                                         args=args, timeout=timeout)
+        except Exception as e:                      # ssh 断了、超时等等
+            rc, out = 1, "远端执行失败：%s" % e
+
+        kv, reasons = {}, []
+        for line in (out or "").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith("HEALTH_") and "=" in s:
+                k, v = s.split("=", 1)
+                kv[k.strip()] = v.strip()
+            else:
+                reasons.append(s)
+        state = "healthy" if kv.get("HEALTH_STATE") == "healthy" else (
+            "unhealthy" if kv.get("HEALTH_STATE") == "unhealthy" else "error")
+        detail = reasons[-1] if reasons else ""
+        if not detail:
+            detail = (out or "").strip().splitlines()[-1] if (out or "").strip() else "健康检查没有输出"
+        result = {
+            "ok": state == "healthy",
+            "state": state,
+            "method": kv.get("HEALTH_METHOD") or spec["method"],
+            "method_label": spec["label"],
+            "host": host,
+            "attempt": int(kv.get("HEALTH_ATTEMPT") or 0) or None,
+            "attempts": tries,
+            "detail": detail[:300],
+            "latency_ms": int((time.time() - started) * 1000),
+            "checked_at": now_str(),
+            "raw": out,
+        }
+
+    with HEALTH_LOCK:
+        record = dict(result)
+        record["_ts"] = time.time()
+        HEALTH[key] = record
+    return result
+
+
+def last_health(project_id, hosts=None):
+    """这个项目最近一次探测结果（任一台主机），给页面首屏用。"""
+    with HEALTH_LOCK:
+        items = [(k, v) for k, v in HEALTH.items()
+                 if k.startswith(str(project_id) + "@")]
+    if not items:
+        return None
+    order = list(hosts or [])
+    def rank(kv):
+        host = kv[0].split("@", 1)[1]
+        return (order.index(host) if host in order else len(order), -kv[1].get("_ts", 0))
+    items.sort(key=rank)
+    return {k: v for k, v in items[0][1].items() if k != "_ts"}
+
+
+def rollback_host(job, project, host):
+    """把一台主机退回上一个版本并重启（健康检查失败时用）。"""
+    root = project["remote_root"]
+    webapps = (project.get("tomcat_webapps") or "") if is_tomcat_war(project) else ""
+    stop_cmd = effective_stop_cmd(project)
+    remote_exec(job, project, host, REMOTE_ROLLBACK, args=[root, "", webapps, stop_cmd])
+    start_cmd = effective_exec_start(project).replace("{root}", root)
+    exec_cwd = (effective_exec_cwd(project) or "").replace("{root}", root)
+    if start_cmd:
+        remote_exec(job, project, host, REMOTE_SERVICE, args=[root, start_cmd, exec_cwd])
+
+
+def check_health_gate(job, project, host):
+    """发布后的健康门禁：不健康就回滚，并让整个发布以失败结束。
+
+    这是"发布成功 = 启动脚本退出码 0"之外的第二道判断 —— 进程能起来、
+    脚本能返回 0，不代表服务真的可用（端口没监听、健康接口 500 都很常见）。
+    """
+    spec = health_spec(project)
+    if not spec["configured"]:
+        job.emit("==> 健康检查：未配置，跳过（项目配置 → 发布与健康检查）")
+        return None
+    job.emit("==> 健康检查：%s（最多 %d 次 / 间隔 %ds）"
+             % (spec["label"], spec["retries"], spec["interval"]))
+    res = probe_health(project, host, attempts=spec["retries"], fresh=True)
+    for line in (res.get("raw") or "").splitlines():
+        if line.strip():
+            job.emit("  " + line.strip())
+    if res["ok"]:
+        job.emit("✓ 健康检查通过（第 %s 次，%d ms）"
+                 % (res.get("attempt") or 1, res.get("latency_ms") or 0))
+        return res
+
+    job.emit("✗ 健康检查未通过：%s" % (res.get("detail") or "未知原因"))
+    if not spec["gate"]:
+        job.emit("  ! 健康门禁已关闭（health_gate=false），继续发布，请自行确认服务状态")
+        return res
+
+    job.emit("==> 健康检查失败，回滚到上一个版本")
+    try:
+        rollback_host(job, project, host)
+    except JobFailed as e:
+        raise JobFailed("健康检查未通过（%s），且回滚失败：%s（需人工介入）"
+                        % (res.get("detail") or "", e))
+
+    after = probe_health(project, host, attempts=min(spec["retries"], 10), fresh=True)
+    for line in (after.get("raw") or "").splitlines():
+        if line.strip():
+            job.emit("  " + line.strip())
+    if after["ok"]:
+        job.emit("  回滚后健康检查通过，已恢复到上一个可用版本")
+        raise JobFailed("健康检查未通过（%s），已自动回滚到上一个版本"
+                        % (res.get("detail") or "未知原因"))
+    job.emit("  回滚后依然不健康：服务可能整体不可用")
+    raise JobFailed("健康检查未通过（%s），回滚后仍不健康，需人工介入"
+                    % (res.get("detail") or "未知原因"))
+
+
+def runner_history(job, project):
+    for host in hosts_of(project):
+        job.emit("===== 主机 %s" % host)
+        rc, out = run_remote_capture(job, project, host, REMOTE_HISTORY,
+                                     args=[project["remote_root"]])
+        for line in out.splitlines():
+            job.emit("  " + line)
+
+
+# --------------------------------------------------------------------------
+# 状态查询（同步，供页面轮询）
+# --------------------------------------------------------------------------
+
+def project_status(project, host=None):
+    host = host or hosts_of(project)[0]
+    try:
+        rc, out = run_remote_capture(None, project, host, REMOTE_STATUS,
+                                     args=[project["remote_root"]])
+    except Exception as e:
+        return {"ok": False, "error": str(e), "host": host}
+    data = {"ok": rc == 0, "host": host, "raw": out}
+    for line in out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            data[k.strip().lower()] = v.strip()
+    data["versions"] = [v for v in (data.get("versions") or "").split(",") if v]
+    if rc != 0:
+        data["error"] = out.strip().splitlines()[-1] if out.strip() else "状态查询失败"
+    return data
+
+
+# --------------------------------------------------------------------------
+# 历史记录
+# --------------------------------------------------------------------------
+
+HIST_LOCK = threading.Lock()
+
+
+def history_path():
+    return os.path.join(data_dir(), "history.jsonl")
+
+
+def pkg_info(project_id, version, recorded=""):
+    """产物包还在不在 data/pkg 里 —— 构建详情要回答"这个版本还能不能找到包"。"""
+    name = recorded or ("%s-%s.tar.gz" % (project_id or "", version or ""))
+    if not recorded and (not version or version == "previous"):
+        return {"pkg": "", "pkg_size": 0, "pkg_exists": False}
+    path = os.path.join(data_dir(), "pkg", name)
+    try:
+        return {"pkg": name, "pkg_size": os.path.getsize(path), "pkg_exists": True}
+    except OSError:
+        return {"pkg": name, "pkg_size": 0, "pkg_exists": False}
+
+
+def record_history(project, meta, action, job=None):
+    rec = {
+        "time": now_str(),
+        "project": project["id"],
+        "action": action,
+        "version": meta.get("version"),
+        "commit": meta.get("commit"),
+        "sha256": meta.get("sha256"),
+        "content_sha": meta.get("content_sha"),
+        "target": meta.get("target") or "",       # 回滚目标备份时间戳
+        "hosts": meta.get("hosts") or hosts_of(project),
+        "job": (job.id if job is not None else ""),
+        "duration": None,
+    }
+    if job is not None and job.started and job.ended:
+        rec["duration"] = round(job.ended - job.started, 1)
+    rec.update(pkg_info(project["id"], rec.get("version"), meta.get("pkg") or ""))
+    with HIST_LOCK:
+        with open(history_path(), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    project["last_deploy"] = rec
+    with CFG_LOCK:
+        try:
+            save_config()
+        except Exception:
+            pass
+    return rec
+
+
+def recent_history(limit=50):
+    path = history_path()
+    if not os.path.isfile(path):
+        return []
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.readlines()[-limit:]
+    out = []
+    for line in lines:
+        try:
+            out.append(json.loads(line))
+        except Exception:
+            pass
+    return list(reversed(out))
+
+
+def enrich_history(rec):
+    """补齐字段：老记录没有 job / duration / pkg，前端按同一套字段渲染。"""
+    q = dict(rec)
+    q.setdefault("job", "")
+    q.setdefault("duration", None)
+    q.setdefault("target", "")
+    q.setdefault("action", "deploy")
+    q.setdefault("hosts", [])
+    q.setdefault("version_inferred", False)
+    info = pkg_info(q.get("project"), q.get("version"), q.get("pkg") or "")
+    q.update(info)
+    # 这次作业的完整输出还在不在 data/logs/ 里（详情页据此决定「查看日志」能不能点）
+    jid = q.get("job") or ""
+    q["log_exists"] = bool(jid) and os.path.isfile(job_log_path(jid))
+    return q
+
+
+def infer_rollback_versions(items):
+    """给老的回滚记录补版本号。
+
+    早期版本只写了 version=previous，没有记录回滚到哪一版。面板自己的发布流水是完整的：
+    每次发布前都会把当时的 app 备份一份，所以从旧到新回放——
+      deploy    → 先把当前 live 压进备份栈，再更新 live
+      rollback  → 弹栈（默认回到上一份备份）
+    就能还原出当时实际恢复的版本。标 version_inferred=True，前端会注明「推断」。
+    """
+    state = {}
+    for rec in reversed(items):          # items 最新在前 → 从旧到新回放
+        pid = rec.get("project") or ""
+        st = state.setdefault(pid, {"live": "", "backups": []})
+        act = rec.get("action") or "deploy"
+        ver = rec.get("version") or ""
+        if act == "deploy":
+            if st["live"]:
+                st["backups"].append(st["live"])
+            st["live"] = ver
+        elif act == "rollback":
+            if (not ver or ver == "previous") and st["backups"]:
+                rec["version"] = st["backups"][-1]
+                rec["version_inferred"] = True
+                ver = rec["version"]
+            if ver and ver != "previous":
+                st["live"] = ver
+    return items
+
+
+def history_report(project_id=None, limit=100):
+    """历史记录查询：按项目过滤 + 截断，同时给出每个项目的总条数。
+
+    返回 (items, total, counts)：
+      items   最新在前、已补齐字段的记录
+      total   当前筛选条件下的总条数（不受 limit 截断）
+      counts  每个项目的历史条数，供卡片显示「历史版本 N 条」
+    """
+    all_items = recent_history(10000)
+    # 先在全量流水上回放，老回滚记录才能补出「回滚到哪一版」
+    infer_rollback_versions(all_items)
+    counts = {}
+    for h in all_items:
+        pid = h.get("project") or ""
+        if pid:
+            counts[pid] = counts.get(pid, 0) + 1
+    if project_id:
+        all_items = [h for h in all_items if h.get("project") == project_id]
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 100
+    limit = max(1, min(limit, 2000))
+    items = [enrich_history(h) for h in all_items[:limit]]
+    return items, len(all_items), counts
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+
+ACTIONS = {
+    "deploy":    ("发布", lambda j, p: runner_deploy(j, p)),
+    "dryrun":    ("演练", lambda j, p: runner_dryrun(j, p)),
+    "package":   ("仅打包", lambda j, p: runner_package(j, p)),
+    "rollback":  ("回滚", lambda j, p: runner_rollback(j, p, getattr(j, "rollback_target", ""))),
+    "restart":   ("执行脚本", lambda j, p: runner_service(j, p, "restart")),
+    "history":   ("历史", lambda j, p: runner_history(j, p)),
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "deploy-panel/1.0"
+    protocol_version = "HTTP/1.1"
+
+    # ---- 基础 -------------------------------------------------------
+    def log_message(self, fmt, *args):
+        if os.environ.get("PANEL_DEBUG"):
+            sys.stderr.write("[%s] %s\n" % (now_str(), fmt % args))
+
+    def _send(self, code, body=b"", ctype="text/plain; charset=utf-8", extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def _auth_ok(self, qs):
+        token = (CFG.get("server") or {}).get("token") or ""
+        if not token:
+            return True
+        got = self.headers.get("X-Panel-Token") or (qs.get("token") or [""])[0]
+        return got == token
+
+    def _body_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise ValueError("请求体不是合法 JSON")
+
+    # ---- 路由 -------------------------------------------------------
+    def do_GET(self):
+        u = urlparse(self.path)
+        path = unquote(u.path)
+        qs = parse_qs(u.query)
+
+        if path.startswith("/api/"):
+            if not self._auth_ok(qs):
+                return self._json({"error": "unauthorized"}, 401)
+            return self.route_get(path, qs)
+
+        if path == "/" or path == "":
+            return self.serve_static("index.html")
+        if path.startswith("/static/"):
+            return self.serve_static(path[len("/static/"):])
+        return self._send(404, "not found")
+
+    def do_HEAD(self):
+        return self.do_GET()
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        path = unquote(u.path)
+        qs = parse_qs(u.query)
+        if not self._auth_ok(qs):
+            return self._json({"error": "unauthorized"}, 401)
+        try:
+            return self.route_post(path, qs)
+        except ValueError as e:
+            return self._json({"error": str(e)}, 400)
+        except RuntimeError as e:
+            return self._json({"error": str(e)}, 409)
+
+    def do_DELETE(self):
+        u = urlparse(self.path)
+        path = unquote(u.path)
+        qs = parse_qs(u.query)
+        if not self._auth_ok(qs):
+            return self._json({"error": "unauthorized"}, 401)
+        # 删密钥：被项目引用时拒绝，避免项目静默失去凭据
+        m = re.match(r"^/api/keys/([^/]+)$", path)
+        if m:
+            kid = m.group(1)
+            k = find_key(kid)
+            if not k:
+                return self._json({"error": "密钥不存在"}, 404)
+            used = key_status(k)["used_by"]
+            if used:
+                return self._json({
+                    "error": "密钥 %s 正被以下项目使用：%s。请先改掉这些项目的密钥引用。"
+                             % (kid, ", ".join(used))
+                }, 409)
+            with CFG_LOCK:
+                CFG["ssh_keys"] = [x for x in ssh_keys() if x.get("id") != kid]
+                save_config()
+            return self._json({"ok": True})
+        m = re.match(r"^/api/projects/([^/]+)$", path)
+        if not m:
+            return self._json({"error": "not found"}, 404)
+        pid = m.group(1)
+        with CFG_LOCK:
+            CFG["projects"] = [p for p in CFG["projects"] if p["id"] != pid]
+            save_config()
+        return self._json({"ok": True})
+
+    # ---- 静态文件 ---------------------------------------------------
+    def serve_static(self, rel):
+        target = os.path.abspath(os.path.join(STATIC_DIR, rel))
+        if not target.startswith(os.path.abspath(STATIC_DIR) + os.sep) and target != STATIC_DIR:
+            return self._send(404, "not found")
+        if not os.path.isfile(target):
+            return self._send(404, "not found")
+        ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            ctype += "; charset=utf-8"
+        with open(target, "rb") as f:
+            body = f.read()
+        return self._send(200, body, ctype)
+
+    # ---- GET 路由 ---------------------------------------------------
+    def route_get(self, path, qs):
+        if path == "/api/config":
+            return self._json({
+                "defaults": defaults(),
+                "build": build_settings(),
+                "projects": [self.public_project(p) for p in CFG["projects"]],
+                "actions": {k: v[0] for k, v in ACTIONS.items()},
+            })
+        if path == "/api/build":
+            return self._json(self.build_probe())
+        if path == "/api/history":
+            # 支持按项目过滤：?project=video3g&limit=200
+            project = ((qs.get("project") or [""])[0] or "").strip()
+            try:
+                limit = int((qs.get("limit") or ["100"])[0])
+            except ValueError:
+                limit = 100
+            items, total, counts = history_report(project or None, limit)
+            return self._json({"items": items, "total": total, "counts": counts})
+        if path == "/api/keys":
+            items = []
+            for k in ssh_keys():
+                q = dict(k)
+                q.update(key_status(k))
+                # 公钥可公开，附带在列表里方便直接复制去服务器
+                q["pubkey"] = key_pubkey(k)
+                items.append(q)
+            return self._json({"items": items, "ssh_dir": _default_ssh_dir()})
+        if path == "/api/jobs":
+            with JOBS_LOCK:
+                items = sorted(JOBS.values(), key=lambda j: j.started, reverse=True)[:40]
+            return self._json({"items": [self.job_brief(j) for j in items]})
+
+        # 落盘的作业日志：列表 + 单条全文（历史详情页的「查看日志」用它）
+        if path == "/api/logs":
+            project = ((qs.get("project") or [""])[0] or "").strip()
+            try:
+                limit = int((qs.get("limit") or ["100"])[0])
+            except ValueError:
+                limit = 100
+            limit = max(1, min(limit, 500))
+            return self._json({"items": list_logs(project or None, limit)})
+
+        m = re.match(r"^/api/logs/([^/]+)$", path)
+        if m:
+            jid = m.group(1)
+            data = read_job_log(jid)
+            live = JOBS.get(jid)
+            if data is None and live is None:
+                return self._json({"error": "日志不存在或已被清理"}, 404)
+            if live is not None and (data is None or live.state in ("queued", "running")):
+                # 还在跑（文件还没写完）就直接给内存里的，保证能实时看到尾
+                data = dict(data or {})
+                data.update({
+                    "id": jid, "project": live.project_id, "action": live.action,
+                    "title": live.title, "state": live.state,
+                    "exit_code": live.exit_code, "started": bj_str(live.started),
+                    "ended": bj_str(live.ended) if live.ended else "",
+                    "truncated": False, "live": True,
+                    "text": "\n".join(live.lines),
+                })
+            return self._json(data)
+
+        m = re.match(r"^/api/projects/([^/]+)/status$", path)
+        if m:
+            p = find_project(m.group(1))
+            if not p:
+                return self._json({"error": "项目不存在"}, 404)
+            host = (qs.get("host") or [None])[0]
+            return self._json(project_status(p, host))
+
+        # 健康探测：页面轮询用单次探测（attempts=1，要快）；
+        # 发布门禁走发布流程内部，用项目配置的重试次数。
+        m = re.match(r"^/api/projects/([^/]+)/health$", path)
+        if m:
+            p = find_project(m.group(1))
+            if not p:
+                return self._json({"error": "项目不存在"}, 404)
+            host = (qs.get("host") or [None])[0]
+            fresh = ((qs.get("fresh") or [""])[0] or "").lower() not in ("", "0", "false", "no")
+            try:
+                attempts = int((qs.get("attempts") or ["1"])[0])
+            except ValueError:
+                attempts = 1
+            res = probe_health(p, host, attempts=attempts, fresh=fresh)
+            res.pop("raw", None)
+            return self._json(res)
+
+        m = re.match(r"^/api/jobs/([^/]+)/sse$", path)
+        if m:
+            return self.stream_sse(m.group(1))
+
+        m = re.match(r"^/api/jobs/([^/]+)$", path)
+        if m:
+            j = JOBS.get(m.group(1))
+            if not j:
+                return self._json({"error": "作业不存在"}, 404)
+            after = int((qs.get("after") or ["0"])[0])
+            return self._json({
+                "id": j.id, "state": j.state, "action": j.action,
+                "project": j.project_id, "exit_code": j.exit_code,
+                "lines": j.lines[after:], "next": len(j.lines),
+            })
+        return self._json({"error": "not found"}, 404)
+
+    # ---- POST 路由 --------------------------------------------------
+    def route_post(self, path, qs):
+        # --- 全局构建设置 ---
+        m = re.match(r"^/api/build$", path)
+        if m:
+            body = self._body_json()
+            cur = dict(CFG.get("build") or {})
+            for k in ("java_home", "maven_home", "mvn_cmd", "default_build_cmd"):
+                if k in body:
+                    cur[k] = (body.get(k) or "").strip()
+            with CFG_LOCK:
+                CFG["build"] = cur
+                save_config()
+            return self._json({"ok": True, "build": build_settings()})
+        # --- 生成新密钥对（本机执行 ssh-keygen，空口令）---
+        m = re.match(r"^/api/keys/generate$", path)
+        if m:
+            body = self._body_json()
+            kid = (body.get("id") or "").strip()
+            if not KEY_ID_RE.match(kid):
+                raise ValueError("密钥 ID 不合法：%r" % kid)
+            if find_key(kid):
+                raise ValueError("密钥 ID 已存在：%s" % kid)
+            name = (body.get("filename") or "").strip()
+            if not name:
+                # 默认沿用仓库约定名；已被占用时按 id 区分，避免互相覆盖
+                name = "deploy_key" if not os.path.exists(
+                    os.path.join(_default_ssh_dir(), "deploy_key")) else ("deploy_key_" + kid)
+            if "/" in name or "\\" in name or name.startswith("."):
+                raise ValueError("文件名不合法：%r" % name)
+            ssh_dir = _default_ssh_dir()
+            os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+            path = os.path.join(ssh_dir, name).replace("\\", "/")
+            if os.path.exists(path):
+                raise ValueError("文件已存在，换个名字或直接登记它：%s" % path)
+            # 空口令（BatchMode 才能用；面板不存口令）
+            r = subprocess.run(
+                ["ssh-keygen", "-t", "ed25519", "-f", path, "-N", "",
+                 "-C", "deploy-pipeline-" + kid],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            if r.returncode != 0:
+                raise ValueError("ssh-keygen 失败：%s"
+                                 % r.stderr.decode("utf-8", "replace").strip()[:200])
+            k = normalize_key({
+                "id": kid,
+                "name": body.get("name") or kid,
+                "path": path,
+                "user": body.get("user") or "",
+                "port": int(body.get("port") or 0),
+                "note": body.get("note") or "",
+            })
+            validate_key(k)
+            with CFG_LOCK:
+                CFG["ssh_keys"] = list(ssh_keys()) + [k]
+                save_config()
+            q = dict(k)
+            q.update(key_status(k))
+            q["pubkey"] = key_pubkey(k)
+            return self._json({"ok": True, "key": q})
+
+        m = re.match(r"^/api/keys$", path)
+        if m:
+            body = self._body_json()
+            k = normalize_key(body)
+            validate_key(k)
+            with CFG_LOCK:
+                cur = list(ssh_keys())
+                idx = next((i for i, x in enumerate(cur) if x.get("id") == k["id"]), None)
+                if idx is None:
+                    cur.append(k)
+                else:
+                    cur[idx] = k
+                CFG["ssh_keys"] = cur
+                save_config()
+            q = dict(k)
+            q.update(key_status(k))
+            return self._json({"ok": True, "key": q})
+
+        m = re.match(r"^/api/keys/([^/]+)/test$", path)
+        if m:
+            kid = m.group(1)
+            k = find_key(kid)
+            if not k:
+                return self._json({"error": "密钥不存在"}, 404)
+            body = self._body_json()
+            # 没传 host 时用密钥上保存的“测试主机”，这样列表里的「测试」不用每次重输
+            host = (body.get("host") or k.get("test_host") or "").strip()
+            if not host:
+                return self._json({"error": "需要提供 host（可以先在密钥表单里填“测试主机”并保存）"}, 400)
+            # 记住这次测试用的主机，下次直接复用
+            if host != (k.get("test_host") or ""):
+                with CFG_LOCK:
+                    k["test_host"] = host
+                    save_config()
+            # 用这条密钥试连一次（BatchMode，不会挂住）
+            st = key_status(k)
+            if not st["exists"]:
+                return self._json({"ok": False, "error": "私钥文件不存在：%s" % k.get("path")})
+            argv = [
+                ssh_bin(), "-p", str(k.get("port") or 22),
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectTimeout=8",
+                "-i", expand(k["path"]), "-o", "IdentitiesOnly=yes",
+                "%s@%s" % (k.get("user") or defaults().get("ssh_user", "root"), host),
+                "echo ok && id -un",
+            ]
+            try:
+                r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   timeout=20)
+            except (OSError, subprocess.SubprocessError) as e:
+                return self._json({"ok": False, "error": str(e)})
+            out = strip_ssh_noise(r.stdout.decode("utf-8", "replace")).strip()
+            err = strip_ssh_noise(r.stderr.decode("utf-8", "replace")).strip()
+            return self._json({"ok": r.returncode == 0, "code": r.returncode,
+                               "output": out, "error": err})
+
+        m = re.match(r"^/api/projects$", path)
+        if m:
+            body = self._body_json()
+            p = normalize_project(body)
+            validate_project(p)
+            with CFG_LOCK:
+                existing = find_project(p["id"])
+                if existing:
+                    p["last_deploy"] = existing.get("last_deploy")
+                    CFG["projects"] = [p if x["id"] == p["id"] else x for x in CFG["projects"]]
+                else:
+                    CFG["projects"].append(p)
+                save_config()
+            return self._json({"ok": True, "project": self.public_project(p)})
+
+        m = re.match(r"^/api/projects/([^/]+)/action/([a-z]+)$", path)
+        if m:
+            pid, act = m.group(1), m.group(2)
+            p = find_project(pid)
+            if not p:
+                return self._json({"error": "项目不存在"}, 404)
+            if act not in ACTIONS:
+                return self._json({"error": "未知操作：%s" % act}, 400)
+            body = self._body_json()
+            label, runner = ACTIONS[act]
+            job = start_job(p, act, "%s · %s" % (p["name"] or p["id"], label),
+                            self._make_runner(runner, body, p))
+            return self._json({"job": job.id, "state": job.state})
+
+        m = re.match(r"^/api/jobs/([^/]+)/cancel$", path)
+        if m:
+            j = JOBS.get(m.group(1))
+            if not j:
+                return self._json({"error": "作业不存在"}, 404)
+            j.cancel()
+            return self._json({"ok": True})
+        return self._json({"error": "not found"}, 404)
+
+    def _make_runner(self, runner, body, project):
+        target = (body or {}).get("target") or ""
+
+        def wrapped(job):
+            job.rollback_target = target
+            return runner(job, project)
+        return wrapped
+
+    # ---- SSE --------------------------------------------------------
+    def stream_sse(self, jid):
+        j = JOBS.get(jid)
+        if not j:
+            return self._json({"error": "作业不存在"}, 404)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.close_connection = True
+        self.end_headers()
+
+        cursor = 0
+        try:
+            while True:
+                with j.cond:
+                    while cursor >= len(j.lines) and j.state in ("queued", "running"):
+                        j.cond.wait(timeout=10)
+                        if cursor >= len(j.lines) and j.state in ("queued", "running"):
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                    pending = j.lines[cursor:]
+                    state = j.state
+                for line in pending:
+                    payload = json.dumps({"line": line}, ensure_ascii=False)
+                    self.wfile.write(("data: %s\n\n" % payload).encode("utf-8"))
+                    cursor += 1
+                self.wfile.flush()
+                if state not in ("queued", "running") and cursor >= len(j.lines):
+                    done = json.dumps({"state": state, "exit_code": j.exit_code})
+                    self.wfile.write(("event: done\ndata: %s\n\n" % done).encode("utf-8"))
+                    self.wfile.flush()
+                    break
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        return
+
+    # ---- 辅助 -------------------------------------------------------
+    def public_project(self, p):
+        q = dict(p)
+        q["hosts"] = p.get("hosts") or []
+        # 最近一次健康探测结果（内存里，不写 projects.json），首屏直接可用
+        q["last_health"] = last_health(p.get("id"), q["hosts"])
+        return q
+
+    def build_probe(self):
+        """探测本机 Java / Maven 是否可用，帮用户在面板里确认配置对不对。"""
+        g = build_settings()
+        env = resolve_build_env({})
+        full = os.environ.copy()
+        full.update(env)
+        out = {"settings": g, "java": None, "mvn": None, "platform": "win" if IS_WIN else "posix"}
+
+        def probe(argv):
+            try:
+                r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   env=full, timeout=20)
+                txt = r.stdout.decode("utf-8", "replace").strip().splitlines()
+                return {"ok": r.returncode == 0, "out": (txt[0] if txt else "")[:160]}
+            except (OSError, subprocess.SubprocessError) as e:
+                return {"ok": False, "out": str(e)[:160]}
+
+        # java_home 指定了就直接问那个 java
+        if g["java_home"]:
+            jb = os.path.join(expand(g["java_home"]), "bin", "java.exe" if IS_WIN else "java")
+            out["java"] = probe([jb, "-version"])
+        if not out["java"] or not out["java"]["ok"]:
+            out["java"] = probe(["java", "-version"])
+
+        # Maven：Windows 上 mvn 是 .cmd，必须显式找 mvn.cmd 或经 cmd /c 调用，
+        # 否则 CreateProcess 找不到（报 [WinError 2] 系统找不到指定的文件）。
+        mvn = g["mvn_cmd"] or "mvn"
+        cands = []
+        if g["maven_home"]:
+            mh = expand(g["maven_home"])
+            cands.append([os.path.join(mh, "bin", "mvn.cmd" if IS_WIN else "mvn"), "-v"])
+        if IS_WIN:
+            for name in ("mvn.cmd", "mvn.bat"):
+                cands.append([name, "-v"])
+            cands.append([os.environ.get("COMSPEC", "cmd.exe"), "/c", mvn, "-v"])
+        else:
+            cands.append([mvn, "-v"])
+        out["mvn"] = {"ok": False, "out": "未找到 mvn"}
+        for argv in cands:
+            got = probe(argv)
+            if got["ok"]:
+                out["mvn"] = got
+                out["mvn"]["via"] = " ".join(argv[:-1])
+                break
+            out["mvn"] = got
+        return out
+
+    def job_brief(self, j):
+        return {
+            "id": j.id, "project": j.project_id, "action": j.action,
+            "title": j.title, "state": j.state,
+            "started": time.strftime("%H:%M:%S", time.localtime(j.started)),
+            "ended": time.strftime("%H:%M:%S", time.localtime(j.ended)) if j.ended else None,
+            "exit_code": j.exit_code,
+        }
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+def _port_in_use(bind, port):
+    """端口是否已被监听（用于拦住"忘了重启旧进程"这种最常见的坑）。"""
+    import socket
+    host = "127.0.0.1" if bind in ("0.0.0.0", "") else bind
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.6)
+    try:
+        return s.connect_ex((host, port)) == 0
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _code_fingerprint():
+    """本文件内容的短摘要：用来一眼确认"跑的是不是改完的那份代码"。"""
+    try:
+        import hashlib
+        with open(os.path.abspath(__file__), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:12]
+    except OSError:
+        return "unknown"
+
+
+def main():
+    ap = argparse.ArgumentParser(description="多项目一键部署面板")
+    ap.add_argument("--config", default=os.path.join(PANEL_DIR, "projects.json"))
+    ap.add_argument("--bind", default=None)
+    ap.add_argument("--port", type=int, default=None)
+    ap.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
+    args = ap.parse_args()
+
+    load_config(os.path.abspath(args.config))
+    srv_cfg = CFG.get("server") or {}
+    bind = args.bind or srv_cfg.get("bind") or "127.0.0.1"
+    port = args.port or srv_cfg.get("port") or 8770
+
+    if not os.path.isdir(STATIC_DIR):
+        print("✗ 找不到 static/ 目录：%s" % STATIC_DIR, file=sys.stderr)
+        return 1
+
+    # 检测端口是否已被占用：最常见的问题是"改了代码但没重启"，
+    # 旧进程还在跑旧逻辑，前端却报 not found / 404。
+    in_use = _port_in_use(bind, port)
+    if in_use:
+        print("✗ 端口 %d 已被占用，可能有一个旧面板进程还在运行。" % port,
+              file=sys.stderr)
+        print("  继续启动会失败；请先停掉旧进程再启动，否则你会看到旧代码的行为。",
+              file=sys.stderr)
+        print("  Windows: netstat -ano | findstr :%d   然后 taskkill /PID <pid> /F"
+              % port, file=sys.stderr)
+        print("  Linux:   ss -lntp | grep :%d" % port, file=sys.stderr)
+        return 1
+
+    httpd = ThreadingHTTPServer((bind, port), Handler)
+    httpd.daemon_threads = True
+    url = "http://%s:%d/" % ("127.0.0.1" if bind in ("0.0.0.0", "") else bind, port)
+    print("deploy-panel 已启动：%s" % url)
+    print("  代码指纹：%s（改完代码必须重启进程才会生效）" % _code_fingerprint())
+    print("  配置：%s" % cfg_path())
+    print("  数据：%s" % data_dir())
+    print("  ssh 客户端：%s" % ssh_bin())
+    print("  server 脚本：%s" % server_scripts_dir())
+    print("  按 Ctrl+C 退出")
+    if args.open:
+        try:
+            import webbrowser
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n退出")
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

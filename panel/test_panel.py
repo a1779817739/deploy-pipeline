@@ -1,0 +1,1622 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+deploy-panel 的单元测试 / 冒烟测试。
+
+    python3 -m unittest -v test_panel.py
+
+覆盖：
+  - 内容摘要（代替 git commit 做版本标识）是否稳定
+  - 打包结构、属主归零、可执行位、manifest 字段
+  - 项目配置校验
+  - HTTP 接口与静态文件（含路径穿越防护）
+"""
+
+import datetime
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import panel  # noqa: E402
+
+SERVER_DIR = os.path.abspath(os.path.join(HERE, "..", "server"))
+
+
+def to_posix(native_path):
+    """把本机路径转成 bash 能直接用的路径（Windows 走 cygpath，其它平台原样）。"""
+    if not panel.IS_WIN:
+        return native_path.replace("\\", "/")
+    bash = panel.find_bash()
+    if not bash:
+        return native_path.replace("\\", "/")
+    r = subprocess.run([bash, "-c", 'cygpath -u "$1"', "_", native_path],
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return r.stdout.decode("utf-8", "replace").strip() or native_path.replace("\\", "/")
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="panel-test-")
+        self.cfg_path = os.path.join(self.tmp, "projects.json")
+        # 注意：paths.server_scripts_dir 是相对**配置文件**解析的。
+        # 配置放在临时目录时，必须给绝对路径，否则初始化类用例会找不到 server 脚本。
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "server": {"bind": "127.0.0.1", "port": 0, "token": ""},
+                "paths": {"server_scripts_dir": SERVER_DIR, "data_dir": "./data"},
+                "defaults": {"ssh_user": "deployer", "remote_base": "/opt/apps"},
+                "projects": [],
+            }, f)
+        panel.load_config(self.cfg_path)
+        self.proj_dir = os.path.join(self.tmp, "demo")
+        os.makedirs(os.path.join(self.proj_dir, "target"), exist_ok=True)
+        with open(os.path.join(self.proj_dir, "target", "demo.jar"), "wb") as f:
+            f.write(b"JAR-BYTES" * 100)
+        self.project = panel.normalize_project({
+            "id": "demo",
+            "name": "演示",
+            "transport": "local",
+            "workdir": self.proj_dir,
+            "build_cmd": "",
+            "artifact": "target/demo.jar",
+            "exec_start": "/usr/bin/java -jar {root}/current/app/demo.jar",
+            "port": 8081,
+            "hosts": ["localhost"],
+        })
+
+    def tearDown(self):
+        # panel.CFG 是全局的：每个用例结束都重置成一份干净的默认配置，
+        # 否则用例之间会互相污染（例如 ssh_keys 残留到下一条用例）。
+        try:
+            panel.CFG = panel.deep_merge(panel.DEFAULT_CONFIG, {})
+            panel.CFG["_path"] = os.path.join(self.tmp, "projects.json")
+            panel.CFG["projects"] = []
+        except Exception:
+            pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class TestDigest(Base):
+    def test_same_content_same_digest(self):
+        root = os.path.join(self.tmp, "c1")
+        os.makedirs(os.path.join(root, "sub"))
+        with open(os.path.join(root, "a.txt"), "w") as f:
+            f.write("hello")
+        with open(os.path.join(root, "sub", "b.txt"), "w") as f:
+            f.write("world")
+        d1 = panel.content_digest(root)
+
+        root2 = os.path.join(self.tmp, "c2")
+        os.makedirs(os.path.join(root2, "sub"))
+        with open(os.path.join(root2, "sub", "b.txt"), "w") as f:
+            f.write("world")
+        with open(os.path.join(root2, "a.txt"), "w") as f:
+            f.write("hello")
+        self.assertEqual(d1, panel.content_digest(root2), "内容相同、写入顺序不同，摘要必须一致")
+
+    def test_content_change_changes_digest(self):
+        root = os.path.join(self.tmp, "c3")
+        os.makedirs(root)
+        p = os.path.join(root, "a.txt")
+        with open(p, "w") as f:
+            f.write("hello")
+        d1 = panel.content_digest(root)
+        with open(p, "w") as f:
+            f.write("hello!")
+        self.assertNotEqual(d1, panel.content_digest(root))
+
+
+class TestVersionStamp(Base):
+    """版本号里的时间戳用北京时间（UTC+8），不再是 UTC。"""
+
+    def test_version_uses_beijing_time(self):
+        job = panel.Job("j1", "demo", "package", "打包")
+        _pkg, meta = panel.build_package(job, self.project)
+        stamp = meta["version"].rsplit("-", 1)[0]            # 20261208-102028
+        built = datetime.datetime.strptime(stamp, "%Y%m%d-%H%M%S")
+        beijing_now = panel.bj_now().replace(tzinfo=None)
+        self.assertLess(abs((beijing_now - built).total_seconds()), 300,
+                        "版本号时间应接近北京时间 %s，实际 %s" % (beijing_now, built))
+        # 与 UTC 相差约 8 小时：确认不是旧的 gmtime
+        utc_now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        self.assertGreater(abs((utc_now - built).total_seconds()), 3600)
+
+    def test_history_time_is_beijing(self):
+        now = datetime.datetime.strptime(panel.now_str(), "%Y-%m-%d %H:%M:%S")
+        beijing_now = panel.bj_now().replace(tzinfo=None, microsecond=0)
+        self.assertLessEqual(abs((beijing_now - now).total_seconds()), 60)
+
+
+class TestPackage(Base):
+    def test_package_structure(self):
+        job = panel.Job("j1", "demo", "package", "打包")
+        pkg, meta = panel.build_package(job, self.project)
+
+        self.assertTrue(os.path.isfile(pkg))
+        self.assertEqual(os.path.basename(pkg), "demo-%s.tar.gz" % meta["version"])
+        self.assertEqual(meta["sha256"], panel.sha256_file(pkg))
+
+        with tarfile.open(pkg) as tar:
+            names = tar.getnames()
+            self.assertIn("./app/demo.jar", names)
+            self.assertIn("./.deploy-manifest.json", names)
+            # app/ 里也要有一份 manifest：部署后备份能读出这一版是什么版本
+            self.assertIn("./app/.deploy-manifest.json", names)
+
+            for ti in tar.getmembers():
+                self.assertEqual(ti.uid, 0, "包内 uid 必须归零：%s" % ti.name)
+                self.assertEqual(ti.gid, 0)
+                self.assertEqual(ti.uname, "")
+
+            manifest = json.loads(tar.extractfile("./.deploy-manifest.json").read().decode())
+            self.assertEqual(manifest["app"], "demo")
+            self.assertEqual(manifest["version"], meta["version"])
+            self.assertEqual(manifest["content_sha"], meta["content_sha"])
+            self.assertEqual(manifest["source"], "panel")
+            # built_at 带北京时间偏移，不再是不带时区的 UTC "Z"
+            self.assertTrue(manifest["built_at"].endswith("+08:00"), manifest["built_at"])
+            # 没有 git 时 commit 用内容摘要兜底，绝不能是 unknown
+            self.assertNotIn(manifest["commit"], ("", "unknown"))
+            app_manifest = json.loads(
+                tar.extractfile("./app/.deploy-manifest.json").read().decode())
+            self.assertEqual(app_manifest["version"], meta["version"])
+
+    def test_exec_bit(self):
+        proj = dict(self.project)
+        proj["artifact"] = "target"
+        proj["exec"] = ["demo.jar"]
+        os.makedirs(os.path.join(self.proj_dir, "target"), exist_ok=True)
+        job = panel.Job("j2", "demo", "package", "打包")
+        pkg, _ = panel.build_package(job, proj)
+        with tarfile.open(pkg) as tar:
+            mode = tar.getmember("./app/demo.jar").mode & 0o777
+        self.assertEqual(mode, 0o755)
+
+    def test_jar_without_exec_stays_0644(self):
+        job = panel.Job("j3", "demo", "package", "打包")
+        pkg, _ = panel.build_package(job, self.project)
+        with tarfile.open(pkg) as tar:
+            mode = tar.getmember("./app/demo.jar").mode & 0o777
+        self.assertEqual(mode, 0o644)
+
+    def test_missing_artifact_fails(self):
+        proj = dict(self.project)
+        proj["artifact"] = "target/nope.jar"
+        job = panel.Job("j4", "demo", "package", "打包")
+        with self.assertRaises(panel.JobFailed):
+            panel.build_package(job, proj)
+
+    def test_versioned_jar_kept_by_name(self):
+        """带版本号的 jar 按原名进包：极简流程不做稳定软链。"""
+        proj = dict(self.project)
+        src = os.path.join(self.proj_dir, "target", "demo-1.2.0.jar")
+        with open(src, "wb") as f:
+            f.write(b"JAR")
+        proj["artifact"] = "target/demo-1.2.0.jar"
+
+        job = panel.Job("j5", "demo", "package", "打包")
+        pkg, _ = panel.build_package(job, proj)
+        with tarfile.open(pkg) as tar:
+            names = tar.getnames()
+        self.assertIn("./app/demo-1.2.0.jar", names)
+        # 不再生成额外软链
+        self.assertNotIn("./app/demo.jar", names)
+
+    def test_war_kept_by_name(self):
+        """war 同样按原名进包，不造软链。"""
+        proj = dict(self.project)
+        src = os.path.join(self.proj_dir, "target", "demo-2.1.0.war")
+        with open(src, "wb") as f:
+            f.write(b"WAR")
+        proj["artifact"] = "target/demo-2.1.0.war"
+
+        job = panel.Job("j6", "demo", "package", "打包")
+        pkg, _ = panel.build_package(job, proj)
+        with tarfile.open(pkg) as tar:
+            names = tar.getnames()
+        self.assertIn("./app/demo-2.1.0.war", names)
+        self.assertNotIn("./app/demo.war", names)
+
+
+class TestTomcat(Base):
+    """外部 Tomcat：war 不能靠软链生效，必须靠部署钩子写进 webapps。"""
+
+    def tomcat_project(self, **kw):
+        p = dict(self.project)
+        p.update({
+            "deploy_mode": "tomcat",
+            "war_name": "",
+            "context_path": "order-service",
+            "tomcat_webapps": "/opt/tomcat/webapps",
+        })
+        p.update(kw)
+        return p
+
+    def test_is_tomcat_war(self):
+        self.assertTrue(panel.is_tomcat_war(self.tomcat_project()))
+        self.assertFalse(panel.is_tomcat_war(self.project))
+
+    def test_hook_mentions_webapps_and_atomic_move(self):
+        text = panel.render_tomcat_hook(self.tomcat_project())
+        self.assertIn("/opt/tomcat/webapps", text)
+        # 原子替换：先写临时名再 mv（按最终部署名，改名部署时也成立）
+        self.assertIn('cp "$ROOT/app/$WAR_NAME" "$WEBAPPS/.$DEPLOY_AS.tmp"', text)
+        self.assertIn('mv -f "$WEBAPPS/.$DEPLOY_AS.tmp" "$WEBAPPS/$DEPLOY_AS"', text)
+        # 必须先删解包目录，否则 Tomcat 可能继续跑旧代码
+        self.assertIn("rm -rf", text)
+        self.assertLess(text.index("rm -rf"), text.index('mv -f "$WEBAPPS/.$DEPLOY_AS.tmp"'))
+        self.assertTrue(text.startswith("#!/usr/bin/env bash"))
+
+    def test_hook_honors_explicit_war_name(self):
+        p = self.tomcat_project(war_name="fixed.war")
+        text = panel.render_tomcat_hook(p)
+        self.assertIn('WAR_NAME="fixed.war"', text)
+        self.assertNotIn("for f in \"$RELEASE_DIR/app\"/*.war", text)
+
+    def test_hook_auto_detects_war(self):
+        text = panel.render_tomcat_hook(self.tomcat_project())
+        self.assertIn('for f in "$ROOT/app"/*.war', text)
+
+    def test_hook_rename_to_root_war(self):
+        """独占 Tomcat：包里的 order-service.war 部署成 ROOT.war，走根路径。"""
+        p = self.tomcat_project(war_name="order-service.war", deploy_as="ROOT.war")
+        text = panel.render_tomcat_hook(p)
+        self.assertIn('WAR_NAME="order-service.war"', text)
+        self.assertIn('DEPLOY_AS="ROOT.war"', text)
+        # 必须按 DEPLOY_AS 落盘，而不是沿用包内原名
+        self.assertIn('mv -f "$WEBAPPS/.$DEPLOY_AS.tmp" "$WEBAPPS/$DEPLOY_AS"', text)
+
+    def test_hook_defaults_deploy_as_to_war_name(self):
+        text = panel.render_tomcat_hook(self.tomcat_project())
+        self.assertIn('DEPLOY_AS="$WAR_NAME"', text)
+
+    def test_hook_cleans_both_exploded_dirs(self):
+        """改名部署时，ROOT/ 和 order-service/ 两个解包目录都可能存在，都要清。"""
+        p = self.tomcat_project(war_name="order-service.war", deploy_as="ROOT.war")
+        text = panel.render_tomcat_hook(p)
+        self.assertIn('for cand in "${DEPLOY_AS%.war}" "${WAR_NAME%.war}"', text)
+
+    def test_validate_deploy_as_must_end_with_war(self):
+        p = self.tomcat_project(deploy_as="ROOT")
+        with self.assertRaises(ValueError):
+            panel.validate_project(p)
+
+    def test_validate_deploy_as_no_path(self):
+        for bad in ("../ROOT.war", "a/ROOT.war", "a\\b.war"):
+            p = self.tomcat_project(deploy_as=bad)
+            with self.assertRaises(ValueError, msg="应拒绝 deploy_as=%r" % bad):
+                panel.validate_project(p)
+
+    def test_validate_tomcat_webapps_absolute(self):
+        p = self.tomcat_project(tomcat_webapps="relative/webapps")
+        with self.assertRaises(ValueError):
+            panel.validate_project(p)
+
+    def test_validate_deploy_mode_enum(self):
+        p = dict(self.project)
+        p["deploy_mode"] = "docker"
+        with self.assertRaises(ValueError):
+            panel.validate_project(p)
+
+    def test_root_war_deploy_end_to_end(self):
+        """真实执行钩子：确认 ROOT.war 落盘、两个旧解包目录都被清掉。"""
+        bash = panel.find_bash()
+        if not bash:
+            self.skipTest("没有 bash")
+
+        webapps = os.path.join(self.tmp, "tomcat", "webapps")
+        os.makedirs(webapps)
+        # 两个候选解包目录都造出来
+        for d in ("ROOT", "order-service"):
+            os.makedirs(os.path.join(webapps, d))
+            with open(os.path.join(webapps, d, "stale.txt"), "w") as f:
+                f.write("old")
+
+        root = os.path.join(self.tmp, "opt", "order-service")
+        os.makedirs(os.path.join(root, "hooks"))
+        rel_app = os.path.join(root, "releases", "r1", "app")
+        os.makedirs(rel_app)
+        with open(os.path.join(rel_app, "order-service.war"), "wb") as f:
+            f.write(b"ROOT-WAR-CONTENT")
+
+        p = self.tomcat_project(war_name="order-service.war", deploy_as="ROOT.war",
+                                tomcat_webapps=to_posix(webapps))
+        hook = os.path.join(root, "hooks", "pre-deploy.sh")
+        with open(hook, "w", encoding="utf-8", newline="\n") as f:
+            f.write(panel.render_tomcat_hook(p))
+        os.chmod(hook, 0o755)
+
+        out = subprocess.run([bash, to_posix(hook), to_posix(os.path.join(root, "releases", "r1"))],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        log = out.stdout.decode("utf-8", "replace")
+        self.assertEqual(out.returncode, 0, log)
+
+        rootwar = os.path.join(webapps, "ROOT.war")
+        self.assertTrue(os.path.isfile(rootwar), "必须落盘为 ROOT.war\n" + log)
+        with open(rootwar, "rb") as f:
+            self.assertEqual(f.read(), b"ROOT-WAR-CONTENT")
+        self.assertFalse(os.path.exists(os.path.join(webapps, "order-service.war")),
+                         "不应留下包内原名的 war")
+        self.assertFalse(os.path.isdir(os.path.join(webapps, "ROOT")), "ROOT/ 解包目录必须清掉")
+        self.assertFalse(os.path.isdir(os.path.join(webapps, "order-service")),
+                         "order-service/ 解包目录也必须清掉")
+
+class TestConfig(Base):
+    def test_defaults_filled(self):
+        self.assertEqual(self.project["service_name"], "demo")
+        self.assertEqual(self.project["deploy_user"], "deployer")
+        self.assertEqual(self.project["health_url"], "http://127.0.0.1:8081/health")
+
+    def test_bad_id_rejected(self):
+        for bad in ("Demo", "a", "../etc", "demo service", ""):
+            p = dict(self.project)
+            p["id"] = bad
+            with self.assertRaises(ValueError, msg="应拒绝 id=%r" % bad):
+                panel.validate_project(p)
+
+    def test_empty_hosts_rejected(self):
+        p = dict(self.project)
+        p["hosts"] = []
+        with self.assertRaises(ValueError):
+            panel.validate_project(p)
+
+
+class HttpBase(Base):
+    """带真实 HTTP 服务端的小工具，供各接口用例复用。"""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "server": {"bind": "127.0.0.1", "port": 0, "token": ""},
+                "paths": {"server_scripts_dir": "../server", "data_dir": "./data"},
+                "defaults": {"ssh_user": "deployer", "remote_base": "/opt/apps"},
+                "projects": [{
+                    "id": "demo", "name": "演示", "transport": "local",
+                    "workdir": self.proj_dir, "build_cmd": "",
+                    "artifact": "target/demo.jar", "hosts": ["localhost"],
+                }],
+            }, f)
+        panel.load_config(self.cfg_path)
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), panel.Handler)
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        super().tearDown()
+
+    def get(self, path, raw=False):
+        url = "http://127.0.0.1:%d%s" % (self.port, path)
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:
+                body = r.read()
+                return r.status, (body if raw else body.decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", "replace")
+
+    def post(self, path, payload=None):
+        url = "http://127.0.0.1:%d%s" % (self.port, path)
+        data = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+
+class TestHttp(HttpBase):
+    """HTTP 接口与静态文件。"""
+
+    def test_config_api(self):
+        code, body = self.get("/api/config")
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertEqual(len(data["projects"]), 1)
+        self.assertEqual(data["projects"][0]["id"], "demo")
+        self.assertIn("deploy", data["actions"])
+
+    def test_index_served(self):
+        code, body = self.get("/", raw=True)
+        self.assertEqual(code, 200)
+        html = body.decode("utf-8")
+        self.assertIn("部署面板", html)
+        self.assertIn('type="module"', html)
+        self.assertIn("/static/assets/", html)
+
+    def test_static_js(self):
+        code, body = self.get("/", raw=True)
+        self.assertEqual(code, 200)
+        html = body.decode("utf-8")
+        match = re.search(r"/static/assets/index-[^\"']+\.js", html)
+        self.assertIsNotNone(match, html[:500])
+        code, body = self.get(match.group(0))
+        self.assertEqual(code, 200)
+        self.assertIn("EventSource", body)
+
+    def test_path_traversal_blocked(self):
+        code, _ = self.get("/static/../panel.py")
+        self.assertEqual(code, 404)
+
+    def test_unknown_project_404(self):
+        code, _ = self.get("/api/projects/nope/status")
+        self.assertEqual(code, 404)
+
+    def test_action_runs_to_completion(self):
+        """走完整链路：POST 启动作业 → 轮询作业状态 → 拿到日志。"""
+        code, data = self.post("/api/projects/demo/action/package")
+        self.assertEqual(code, 200, data)
+        job_id = data["job"]
+
+        state = None
+        lines = []
+        for _ in range(120):
+            code, raw = self.get("/api/jobs/%s" % job_id)
+            self.assertEqual(code, 200)
+            body = json.loads(raw)
+            state = body["state"]
+            lines = body["lines"]
+            if state not in ("queued", "running"):
+                break
+            import time as _t
+            _t.sleep(0.2)
+
+        self.assertEqual(state, "success", "\n".join(lines))
+        self.assertTrue(any("包路径" in l for l in lines), "\n".join(lines))
+        for l in lines:
+            self.assertNotIn("TypeError", l, "作业调度接线错误：\n" + "\n".join(lines))
+
+    def test_job_busy_conflict(self):
+        """同一项目不允许并发发布。"""
+        code, _ = self.post("/api/projects/demo/action/package")
+        self.assertEqual(code, 200)
+        code2, body2 = self.post("/api/projects/demo/action/package")
+        self.assertEqual(code2, 409, body2)
+        self.assertIn("正在进行的任务", body2.get("error", ""))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+class TestSshKeys(Base):
+    """SSH 密钥库：登记一次、多项目复用，且不泄露私钥内容。"""
+
+    def make_key(self, name="dk"):
+        path = os.path.join(self.tmp, name)
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-f", path, "-N", "", "-C", "t"],
+                       capture_output=True)
+        return path.replace("\\", "/")
+
+    def test_validate_rejects_bad_id(self):
+        for bad in ("BAD", "有中文", "", "x" * 40):
+            with self.assertRaises(ValueError, msg="应拒绝 id=%r" % bad):
+                panel.validate_key(panel.normalize_key({"id": bad, "path": "/tmp/k"}))
+
+    def test_validate_requires_path(self):
+        with self.assertRaises(ValueError):
+            panel.validate_key(panel.normalize_key({"id": "k1", "path": ""}))
+
+    def test_validate_rejects_duplicate_path(self):
+        p = self.make_key()
+        panel.CFG["ssh_keys"] = [panel.normalize_key({"id": "a", "path": p})]
+        with self.assertRaises(ValueError):
+            panel.validate_key(panel.normalize_key({"id": "b", "path": p}))
+
+    def test_fingerprint_matches_ssh_keygen(self):
+        p = self.make_key()
+        if not os.path.isfile(p + ".pub"):
+            self.skipTest("没有 ssh-keygen")
+        fp = panel.key_fingerprint(p)
+        self.assertTrue(fp.startswith("SHA256:"), fp)
+        r = subprocess.run(["ssh-keygen", "-lf", p + ".pub"],
+                           capture_output=True, text=True)
+        self.assertIn(fp, r.stdout)
+
+    def test_key_status_reports_missing_file(self):
+        k = panel.normalize_key({"id": "gone", "path": "/nonexistent/key"})
+        st = panel.key_status(k)
+        self.assertFalse(st["exists"])
+        self.assertEqual(st["fingerprint"], "")
+
+    def test_ref_overrides_user_and_port(self):
+        p = self.make_key()
+        panel.CFG["ssh_keys"] = [panel.normalize_key(
+            {"id": "prod", "path": p, "user": "root", "port": 2222})]
+        prj = panel.normalize_project({
+            "id": "demo", "transport": "ssh", "hosts": ["1.2.3.4"],
+            "ssh_key_ref": "prod", "ssh_user": "ignored", "ssh_port": 22,
+        })
+        argv = panel.ssh_prefix(prj, "1.2.3.4")
+        self.assertIn("2222", argv)
+        self.assertIn("root@1.2.3.4", argv)
+        self.assertIn(p, argv)
+
+    def test_no_ref_keeps_project_own_key(self):
+        prj = panel.normalize_project({
+            "id": "demo", "transport": "ssh", "hosts": ["h"], "ssh_key": "/tmp/own"})
+        argv = panel.ssh_prefix(prj, "h")
+        self.assertIn("/tmp/own", argv)
+
+    def test_usage_counts_referencing_projects(self):
+        panel.CFG["ssh_keys"] = [panel.normalize_key({"id": "prod", "path": "/tmp/k"})]
+        panel.CFG["projects"] = [
+            panel.normalize_project({"id": "a", "hosts": ["h"], "ssh_key_ref": "prod"}),
+            panel.normalize_project({"id": "b", "hosts": ["h"], "ssh_key_ref": "prod"}),
+            panel.normalize_project({"id": "c", "hosts": ["h"]}),
+        ]
+        st = panel.key_status(panel.find_key("prod"))
+        self.assertEqual(st["usage"], 2)
+        self.assertEqual(sorted(st["used_by"]), ["a", "b"])
+
+    def test_config_roundtrip_keeps_keys(self):
+        panel.CFG["ssh_keys"] = [panel.normalize_key(
+            {"id": "prod", "path": "/tmp/k", "test_host": "10.0.2.11"})]
+        panel.save_config()
+        panel.load_config(self.cfg_path)
+        ids = [k["id"] for k in panel.ssh_keys()]
+        self.assertIn("prod", ids, "手工登记的密钥必须保留")
+        self.assertEqual(panel.find_key("prod")["test_host"], "10.0.2.11")
+        # 仓库里存在 .ssh-deploy/deploy_key 时会额外自动登记 repo-deploy
+        for k in panel.ssh_keys():
+            self.assertNotEqual(k["path"], "", "每条密钥都应有路径")
+            self.assertIn("test_host", k, "老配置加载后也应补上 test_host 字段")
+
+class TestSshKeysExtra(Base):
+    """密钥库：公钥读取、生成接口、指标准确性。"""
+
+    def make_key(self, name="dk"):
+        path = os.path.join(self.tmp, name)
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-f", path, "-N", "", "-C", "t"],
+                       capture_output=True)
+        return path.replace("\\", "/")
+
+    def test_pubkey_read_from_pub_file(self):
+        p = self.make_key()
+        if not os.path.isfile(p + ".pub"):
+            self.skipTest("没有 ssh-keygen")
+        k = panel.normalize_key({"id": "k", "path": p})
+        pub = panel.key_pubkey(k)
+        self.assertTrue(pub.startswith("ssh-ed25519"), pub[:40])
+
+    def test_pubkey_derives_when_pub_missing(self):
+        p = self.make_key()
+        if not os.path.isfile(p + ".pub"):
+            self.skipTest("没有 ssh-keygen")
+        with open(p + ".pub", encoding="utf-8") as f:
+            original = f.read().strip()
+        os.unlink(p + ".pub")            # 只留私钥
+        k = panel.normalize_key({"id": "k", "path": p})
+        derived = panel.key_pubkey(k)
+        self.assertEqual(derived.split()[1], original.split()[1],
+                         "推导出的公钥应与原 .pub 一致")
+
+    def test_pubkey_empty_for_missing_key(self):
+        k = panel.normalize_key({"id": "gone", "path": "/nonexistent/x"})
+        self.assertEqual(panel.key_pubkey(k), "")
+
+    def test_pubkey_never_returns_private_key(self):
+        """公钥接口绝不能吐出私钥内容。"""
+        p = self.make_key()
+        if not os.path.isfile(p):
+            self.skipTest("没有 ssh-keygen")
+        with open(p, encoding="utf-8", errors="replace") as f:
+            private_body = f.read()
+        pub = panel.key_pubkey(panel.normalize_key({"id": "k", "path": p}))
+        self.assertNotIn("PRIVATE KEY", pub)
+        self.assertNotIn(private_body[:120], pub)
+
+    def test_default_ssh_dir_is_posix(self):
+        d = panel._default_ssh_dir()
+        self.assertNotIn("\\", d, "应统一用正斜杠，前端展示才一致")
+        # 约定：密钥落在仓库内的 .ssh-deploy/，不是用户主目录
+        self.assertTrue(d.endswith(".ssh-deploy"), d)
+        self.assertIn("deploy-pipeline", d)
+
+
+class TestSshKeyTestHost(HttpBase):
+    """测试主机（test_host）随密钥保存，列表测试时直接复用。"""
+
+    def make_key_file(self, name="dk"):
+        path = os.path.join(self.tmp, name)
+        with open(path, "wb") as f:
+            f.write(b"fake-private-key-for-test")
+        return path.replace("\\", "/")
+
+    def test_http_saves_test_host_with_key(self):
+        p = self.make_key_file()
+        code, data = self.post("/api/keys", {
+            "id": "k1", "name": "K1", "path": p, "user": "root", "port": 22,
+            "test_host": "10.0.2.11",
+        })
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data["key"]["test_host"], "10.0.2.11")
+
+        code, raw = self.get("/api/keys")
+        self.assertEqual(code, 200)
+        k = next(x for x in json.loads(raw)["items"] if x["id"] == "k1")
+        self.assertEqual(k["test_host"], "10.0.2.11", "测试主机必须持久化")
+
+    def test_http_test_endpoint_uses_saved_test_host(self):
+        p = self.make_key_file()
+        self.post("/api/keys", {
+            "id": "k1", "name": "K1", "path": p, "user": "root", "port": 22,
+            "test_host": "10.0.2.11",
+        })
+
+        class FakeProc:
+            returncode = 0
+            stdout = b"ok\nroot"
+            stderr = b""
+
+        with mock.patch.object(panel.subprocess, "run", return_value=FakeProc()) as run:
+            code, data = self.post("/api/keys/k1/test", {})
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["ok"], data)
+        argv = run.call_args[0][0]
+        # 具体是哪个 ssh 由 panel.find_ssh() 决定（Windows 上会挑版本更新的那个）
+        self.assertIn(os.path.basename(argv[0]).lower(), ("ssh", "ssh.exe"), argv[0])
+        self.assertIn("root@10.0.2.11", argv, "应使用保存的测试主机，不该要求再次输入")
+
+    def test_http_test_endpoint_remembers_new_host(self):
+        p = self.make_key_file()
+        self.post("/api/keys", {
+            "id": "k1", "name": "K1", "path": p, "user": "root", "port": 22,
+            "test_host": "",
+        })
+
+        class FakeProc:
+            returncode = 1
+            stdout = b""
+            stderr = b"connection refused"
+
+        with mock.patch.object(panel.subprocess, "run", return_value=FakeProc()):
+            code, _ = self.post("/api/keys/k1/test", {"host": "10.0.2.12"})
+        self.assertEqual(code, 200)
+
+        code, raw = self.get("/api/keys")
+        k = next(x for x in json.loads(raw)["items"] if x["id"] == "k1")
+        self.assertEqual(k["test_host"], "10.0.2.12", "测试过的主机应被记住")
+
+    def test_validate_strips_test_host(self):
+        k = panel.normalize_key({"id": "k", "path": "/tmp/k", "test_host": "  10.0.2.11  "})
+        panel.validate_key(k)
+        self.assertEqual(k["test_host"], "10.0.2.11")
+
+    def test_validate_rejects_host_with_whitespace(self):
+        k = panel.normalize_key({"id": "k", "path": "/tmp/k", "test_host": "10.0.2.11 bad"})
+        with self.assertRaises(ValueError):
+            panel.validate_key(k)
+
+class TestTomcatRestartScript(Base):
+    """Tomcat 标准重启脚本：路径推导、命令固定、脚本内容。"""
+
+    def tomcat_project(self, **kw):
+        p = dict(self.project)
+        p.update({
+            "deploy_mode": "tomcat",
+            "artifact": "target/demo.war",
+            "tomcat_webapps": "/root/soft/apache-tomcat-9.0.86-end/webapps",
+            "deploy_as": "ROOT.war",
+        })
+        p.update(kw)
+        return panel.normalize_project(p)
+
+    def test_home_derived_from_webapps(self):
+        p = self.tomcat_project()
+        self.assertEqual(panel.tomcat_home(p), "/root/soft/apache-tomcat-9.0.86-end")
+
+    def test_home_explicit_wins(self):
+        p = self.tomcat_project(tomcat_home="/opt/tomcat9")
+        self.assertEqual(panel.tomcat_home(p), "/opt/tomcat9")
+
+    def test_exec_start_is_fixed_for_tomcat(self):
+        """Tomcat 模式不读项目手写的 exec_start，固定用 bin/tc-restart.sh。"""
+        p = self.tomcat_project(exec_start="whatever-user-typed")
+        self.assertEqual(panel.effective_exec_start(p), "sh {root}/bin/tc-restart.sh")
+
+    def test_exec_cwd_is_catalina_home(self):
+        p = self.tomcat_project(exec_cwd="/wrong")
+        self.assertEqual(panel.effective_exec_cwd(p), "/root/soft/apache-tomcat-9.0.86-end")
+
+    def test_service_mode_keeps_own_command(self):
+        p = panel.normalize_project({
+            "id": "demo", "deploy_mode": "service", "hosts": ["h"],
+            "exec_start": "start.sh start", "exec_cwd": "/opt/demo",
+        })
+        self.assertEqual(panel.effective_exec_start(p), "start.sh start")
+        self.assertEqual(panel.effective_exec_cwd(p), "/opt/demo")
+
+    def test_script_contains_home_and_safe_pid_match(self):
+        p = self.tomcat_project()
+        s = panel.render_tomcat_restart_script(p)
+        self.assertIn('CATALINA_HOME="/root/soft/apache-tomcat-9.0.86-end"', s)
+        # 精确匹配，不能是裸 pkill -f tomcat
+        self.assertIn('[c]atalina.base=$CATALINA_HOME', s)
+        self.assertNotIn("pkill -f tomcat", s)
+        # 必须在 CATALINA_HOME 下启动
+        self.assertIn('cd "$CATALINA_HOME"', s)
+
+    def test_script_supports_actions(self):
+        s = panel.render_tomcat_restart_script(self.tomcat_project())
+        for act in ("start", "stop", "restart", "status"):
+            self.assertIn(act, s, "脚本应支持 %s" % act)
+
+    def test_script_is_valid_bash(self):
+        bash = panel.find_bash()
+        if not bash:
+            self.skipTest("没有 bash")
+        p = self.tomcat_project()
+        path = os.path.join(self.tmp, "tc-restart.sh")
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(panel.render_tomcat_restart_script(p))
+        r = subprocess.run([bash, "-n", path], capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+
+class TestArtifactResolve(Base):
+    """构建产物路径：填目录/glob 自动挑，省去手写版本号。"""
+
+    def setUp(self):
+        super().setUp()
+        self.wd = os.path.join(self.tmp, "proj")
+        os.makedirs(self.wd)
+
+    def make(self, rel, data=b"x", mtime=None):
+        p = os.path.join(self.wd, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(data)
+        if mtime is not None:
+            os.utime(p, (mtime, mtime))
+        return p
+
+    def proj(self, artifact, tomcat=False):
+        return panel.normalize_project({
+            "id": "demo", "hosts": ["h"], "workdir": self.wd,
+            "artifact": artifact,
+            "deploy_mode": "tomcat" if tomcat else "service",
+            "tomcat_home": "/opt/tomcat" if tomcat else "",
+        })
+
+    def test_explicit_file(self):
+        self.make("target/app.jar")
+        art, kind = panel.resolve_artifact(self.proj("target/app.jar"), self.wd)
+        self.assertEqual(kind, "file")
+        self.assertTrue(art.endswith("app.jar"))
+
+    def test_dir_picks_newest_war(self):
+        """目录里有新旧两个 war，挑最新的 —— 升级版本不用改配置。"""
+        self.make("target/app-1.0.war", b"old", mtime=1000)
+        self.make("target/app-2.0.war", b"new", mtime=2000)
+        art, kind = panel.resolve_artifact(self.proj("target", tomcat=True), self.wd)
+        self.assertEqual(kind, "file")
+        self.assertTrue(art.endswith("app-2.0.war"), art)
+
+    def test_dir_ignores_sources_and_non_war(self):
+        self.make("target/app-2.0.war", mtime=1000)
+        self.make("target/app-2.0-sources.war", mtime=3000)
+        self.make("target/notes.txt", mtime=3000)
+        art, _ = panel.resolve_artifact(self.proj("target", tomcat=True), self.wd)
+        self.assertTrue(art.endswith("app-2.0.war"), art)
+
+    def test_glob_picks_newest(self):
+        self.make("target/a-1.war", mtime=100)
+        self.make("target/a-2.war", mtime=200)
+        art, _ = panel.resolve_artifact(self.proj("target/*.war", tomcat=True), self.wd)
+        self.assertTrue(art.endswith("a-2.war"), art)
+
+    def test_empty_dir_fails_clearly(self):
+        os.makedirs(os.path.join(self.wd, "target"))
+        with self.assertRaises(panel.JobFailed) as cm:
+            panel.resolve_artifact(self.proj("target", tomcat=True), self.wd)
+        self.assertIn("war", str(cm.exception))
+
+    def test_service_dir_keeps_whole_dir(self):
+        """service 模式：目录里有 jar + 启动脚本是常见用法，整目录打包。"""
+        self.make("build/a.bin")
+        self.make("build/b.bin")
+        art, kind = panel.resolve_artifact(self.proj("build"), self.wd)
+        self.assertEqual(kind, "dir")
+        self.assertTrue(art.endswith("build"))
+
+    def test_missing_artifact_fails(self):
+        with self.assertRaises(panel.JobFailed):
+            panel.resolve_artifact(self.proj("nope"), self.wd)
+
+    def test_build_package_uses_resolved_war(self):
+        self.make("target/app-9.9.war", b"WARBYTES", mtime=5000)
+        prj = self.proj("target", tomcat=True)
+        job = panel.Job("j", "demo", "package", "p")
+        pkg, meta = panel.build_package(job, prj)
+        import tarfile
+        with tarfile.open(pkg) as tar:
+            names = tar.getnames()
+        self.assertIn("./app/app-9.9.war", names)
+
+
+class TestTomcatPathDerive(Base):
+    """Tomcat 只填一个目录，webapps / 部署目录自动推导。"""
+
+    def test_home_only(self):
+        p = panel.normalize_project({
+            "id": "demo", "hosts": ["h"], "deploy_mode": "tomcat",
+            "tomcat_home": "/opt/tomcat9",
+        })
+        self.assertEqual(p["tomcat_webapps"], "/opt/tomcat9/webapps")
+        self.assertEqual(p["remote_root"], "/opt/tomcat9/deploy")
+        self.assertEqual(p["deploy_as"], "ROOT.war")
+
+    def test_webapps_only(self):
+        p = panel.normalize_project({
+            "id": "demo", "hosts": ["h"], "deploy_mode": "tomcat",
+            "tomcat_webapps": "/opt/tomcat9/webapps",
+        })
+        self.assertEqual(p["tomcat_home"], "/opt/tomcat9")
+        self.assertEqual(p["remote_root"], "/opt/tomcat9/deploy")
+
+    def test_explicit_values_win(self):
+        p = panel.normalize_project({
+            "id": "demo", "hosts": ["h"], "deploy_mode": "tomcat",
+            "tomcat_home": "/opt/tomcat9",
+            "tomcat_webapps": "/data/webapps",
+            "remote_root": "/data/deploy",
+            "deploy_as": "svc.war",
+        })
+        self.assertEqual(p["tomcat_webapps"], "/data/webapps")
+        self.assertEqual(p["remote_root"], "/data/deploy")
+        self.assertEqual(p["deploy_as"], "svc.war")
+
+    def test_service_mode_unaffected(self):
+        p = panel.normalize_project({
+            "id": "demo", "hosts": ["h"], "deploy_mode": "service",
+            "artifact": "dist", "exec_start": "start.sh start",
+        })
+        self.assertEqual(p["tomcat_home"], "")
+        self.assertEqual(p["remote_root"], os.path.join(
+            panel.defaults().get("remote_base", "/opt/apps"), "demo").replace("\\", "/"))
+
+class TestServiceScript(Base):
+    """启动脚本模式：只填脚本名，命令自动拼 start/stop。"""
+
+    def p(self, **kw):
+        d = {"id": "demo", "hosts": ["h"], "deploy_mode": "service"}
+        d.update(kw)
+        return panel.normalize_project(d)
+
+    def test_script_only(self):
+        prj = self.p(service_script="program.sh")
+        self.assertEqual(panel.effective_exec_start(prj), "./program.sh start")
+        self.assertEqual(panel.effective_stop_cmd(prj), "./program.sh stop")
+        self.assertEqual(panel.service_script_path(prj), "program.sh")
+
+    def test_custom_actions(self):
+        prj = self.p(service_script="bin/run.sh", service_start="up", service_stop="down")
+        self.assertEqual(panel.effective_exec_start(prj), "./bin/run.sh up")
+        self.assertEqual(panel.effective_stop_cmd(prj), "./bin/run.sh down")
+
+    def test_none_stop_action_means_no_stop(self):
+        """停止动作填 none 表示不执行停止（有些脚本只提供 start）。"""
+        for v in ("none", "-", "off"):
+            prj = self.p(service_script="program.sh", service_stop=v)
+            self.assertEqual(panel.effective_stop_cmd(prj), "", v)
+
+    def test_explicit_exec_start_still_works(self):
+        prj = self.p(exec_start="sh run.sh start")
+        self.assertEqual(panel.effective_exec_start(prj), "sh run.sh start")
+        self.assertEqual(panel.effective_stop_cmd(prj), "")
+
+    def test_script_wins_over_exec_start(self):
+        prj = self.p(service_script="program.sh", exec_start="whatever")
+        self.assertEqual(panel.effective_exec_start(prj), "./program.sh start")
+
+    def test_tomcat_ignores_script(self):
+        prj = panel.normalize_project({
+            "id": "t", "hosts": ["h"], "deploy_mode": "tomcat",
+            "tomcat_home": "/opt/tomcat", "service_script": "program.sh"})
+        self.assertEqual(panel.effective_exec_start(prj), "sh {root}/bin/tc-restart.sh")
+        self.assertEqual(panel.effective_stop_cmd(prj), "")
+
+
+class TestBuildSettings(Base):
+    """全局 JDK/Maven 设置 + 项目级覆盖。"""
+
+    def setUp(self):
+        super().setUp()
+        panel.CFG["build"] = {
+            "java_home": "/global/jdk21",
+            "maven_home": "/global/maven",
+            "mvn_cmd": "mvn",
+            "default_build_cmd": "mvn -B -DskipTests package",
+        }
+
+    def p(self, **kw):
+        d = {"id": "demo", "hosts": ["h"]}
+        d.update(kw)
+        return panel.normalize_project(d)
+
+    def test_global_inherited(self):
+        env = panel.resolve_build_env(self.p())
+        self.assertEqual(env["JAVA_HOME"], "/global/jdk21")
+        self.assertTrue(env["MAVEN_HOME"].startswith("/global/maven"))
+
+    def test_project_override(self):
+        env = panel.resolve_build_env(self.p(java_home="/proj/jdk8"))
+        self.assertEqual(env["JAVA_HOME"], "/proj/jdk8")
+        # Maven 仍继承全局
+        self.assertTrue(env["MAVEN_HOME"].startswith("/global/maven"))
+
+    def test_build_cmd_falls_back_to_global(self):
+        cmd, src = panel.resolve_build_cmd(self.p(), ".")
+        self.assertEqual(cmd, "mvn -B -DskipTests package")
+        self.assertIn("全局", src)
+
+    def test_build_cmd_project_wins(self):
+        cmd, src = panel.resolve_build_cmd(self.p(build_cmd="npm run build"), ".")
+        self.assertEqual(cmd, "npm run build")
+        self.assertIn("项目", src)
+
+    def test_empty_both_skips_build(self):
+        panel.CFG["build"]["default_build_cmd"] = ""
+        cmd, _ = panel.resolve_build_cmd(self.p(), ".")
+        self.assertEqual(cmd, "")
+
+    def test_settings_roundtrip(self):
+        panel.save_config()
+        panel.load_config(self.cfg_path)
+        self.assertEqual(panel.build_settings()["java_home"], "/global/jdk21")
+
+    def test_build_settings_defaults(self):
+        panel.CFG["build"] = {}
+        g = panel.build_settings()
+        self.assertEqual(g["mvn_cmd"], "mvn")
+        self.assertEqual(g["default_build_cmd"], "")
+
+class TestExecCwd(Base):
+    """启动工作目录的默认值：service 在 app/，tomcat 在 CATALINA_HOME。"""
+
+    def test_service_defaults_to_app(self):
+        p = panel.normalize_project({"id": "d", "hosts": ["h"], "deploy_mode": "service"})
+        self.assertEqual(panel.effective_exec_cwd(p), "{root}/app")
+
+    def test_service_override(self):
+        p = panel.normalize_project({
+            "id": "d", "hosts": ["h"], "deploy_mode": "service",
+            "exec_cwd": "/opt/custom"})
+        self.assertEqual(panel.effective_exec_cwd(p), "/opt/custom")
+
+    def test_tomcat_uses_catalina_home(self):
+        p = panel.normalize_project({
+            "id": "t", "hosts": ["h"], "deploy_mode": "tomcat",
+            "tomcat_home": "/opt/tomcat"})
+        self.assertEqual(panel.effective_exec_cwd(p), "/opt/tomcat")
+
+
+class TestHistory(Base):
+    """构建历史：详情字段、按项目过滤、产物包状态、回滚目标。"""
+
+    def hist_file(self):
+        d = os.path.join(self.tmp, "data")
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, "history.jsonl")
+
+    def write_records(self, recs):
+        with open(self.hist_file(), "w", encoding="utf-8") as f:
+            for r in recs:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    def test_record_has_detail_fields(self):
+        job = panel.Job("demo-1", "demo", "deploy", "发布")
+        job.started -= 2.0
+        job.finish("success", 0)
+        rec = panel.record_history(
+            self.project,
+            {"version": "20261207-101010-abcdef0", "commit": "abcdef0",
+             "sha256": "s" * 64},
+            "deploy", job=job)
+        self.assertEqual(rec["project"], "demo")
+        self.assertEqual(rec["job"], "demo-1")
+        self.assertEqual(rec["hosts"], ["localhost"])
+        self.assertGreaterEqual(rec["duration"], 1.5)
+        self.assertFalse(rec["pkg_exists"])
+        # 必须真的落盘到 history.jsonl（「最近活动 / 历史版本」都读这个文件）
+        with open(self.hist_file(), encoding="utf-8") as f:
+            saved = json.loads(f.readline())
+        self.assertEqual(saved["version"], "20261207-101010-abcdef0")
+        self.assertEqual(saved["job"], "demo-1")
+
+    def test_pkg_backfilled_from_data_dir(self):
+        os.makedirs(os.path.join(self.tmp, "data", "pkg"), exist_ok=True)
+        name = "demo-20261207-101010-abcdef0.tar.gz"
+        with open(os.path.join(self.tmp, "data", "pkg", name), "wb") as f:
+            f.write(b"x" * 2048)
+        rec = panel.record_history(
+            self.project, {"version": "20261207-101010-abcdef0", "sha256": "s"},
+            "deploy")
+        self.assertEqual(rec["pkg"], name)
+        self.assertTrue(rec["pkg_exists"])
+        self.assertEqual(rec["pkg_size"], 2048)
+
+    def test_filter_limit_and_counts(self):
+        self.write_records([
+            {"time": "2026-12-07 10:00:00", "project": "demo", "action": "deploy",
+             "version": "a1"},
+            {"time": "2026-12-07 10:05:00", "project": "other", "action": "deploy",
+             "version": "b1"},
+            {"time": "2026-12-07 10:10:00", "project": "demo", "action": "rollback",
+             "version": "previous", "target": "20261207-100000"},
+        ])
+        items, total, counts = panel.history_report("demo", 10)
+        self.assertEqual(total, 2)
+        self.assertEqual([i["version"] for i in items], ["previous", "a1"])  # 最新在前
+        self.assertEqual(counts, {"demo": 2, "other": 1})
+        # 老记录没有 job/duration/pkg，也要补齐，前端按同一套字段渲染
+        for k in ("job", "duration", "target", "pkg", "pkg_size",
+                  "pkg_exists", "hosts"):
+            self.assertIn(k, items[1])
+        self.assertEqual(items[0]["hosts"], [])
+
+        items, total, _ = panel.history_report("demo", 1)
+        self.assertEqual(total, 2, "total 不受 limit 截断")
+        self.assertEqual(len(items), 1)
+
+    def test_restored_backup_ts(self):
+        job = panel.Job("demo-rb", "demo", "rollback", "回滚")
+        job.emit("--- 主机 localhost")
+        job.emit("  已还原产物：bak/app/20261207-100000 -> app")
+        self.assertEqual(panel.restored_backup_ts(job), "20261207-100000")
+        empty = panel.Job("x", "demo", "deploy", "发布")
+        self.assertEqual(panel.restored_backup_ts(empty), "")
+
+    def test_job_kv_and_remote_scripts(self):
+        job = panel.Job("j", "demo", "rollback", "回滚")
+        job.emit("ROLLED_TS=20261207-100000")
+        job.emit("ROLLED_VERSION=20261207-095500-abc1234")
+        self.assertEqual(panel.job_kv(job, "ROLLED_TS"), "20261207-100000")
+        self.assertEqual(panel.job_kv(job, "ROLLED_VERSION"), "20261207-095500-abc1234")
+        self.assertEqual(panel.job_kv(job, "NOPE"), "")
+        # 远端脚本必须回传这两个键，回滚历史才有版本号
+        self.assertIn("ROLLED_VERSION=", panel.REMOTE_ROLLBACK)
+        self.assertIn('printf \'VERSION=%s\\n\'', panel.REMOTE_STATUS)
+
+    def test_infer_rollback_versions(self):
+        """老记录只有 previous：按发布压栈 / 回滚弹栈回放，推出恢复的版本。"""
+        self.write_records([
+            {"time": "2026-12-07 10:00:00", "project": "demo", "action": "deploy",
+             "version": "vA"},
+            {"time": "2026-12-07 10:05:00", "project": "demo", "action": "deploy",
+             "version": "vB"},
+            {"time": "2026-12-07 10:06:00", "project": "demo", "action": "rollback",
+             "version": "previous"},
+            {"time": "2026-12-07 10:10:00", "project": "demo", "action": "deploy",
+             "version": "vC"},
+            {"time": "2026-12-07 10:11:00", "project": "demo", "action": "rollback",
+             "version": "previous"},
+        ])
+        items, total, _ = panel.history_report("demo", 50)
+        self.assertEqual(total, 5)
+        # 最新在前：rollback@10:11 恢复到 vA（回滚前 live=vC，备份栈顶是 vA）
+        self.assertEqual(items[0]["version"], "vA")
+        self.assertTrue(items[0]["version_inferred"])
+        # 更早的 rollback@10:06 也是恢复到 vA
+        self.assertEqual(items[2]["version"], "vA")
+        self.assertTrue(items[2]["version_inferred"])
+        # 发布记录不受影响
+        self.assertEqual(items[1]["version"], "vC")
+        self.assertFalse(items[1].get("version_inferred"))
+
+    def test_new_rollback_version_is_not_overwritten(self):
+        """新记录已经从 manifest 拿到版本号，回放不能把它改掉。"""
+        self.write_records([
+            {"time": "2026-12-07 10:00:00", "project": "demo", "action": "deploy",
+             "version": "vA"},
+            {"time": "2026-12-07 10:05:00", "project": "demo", "action": "deploy",
+             "version": "vB"},
+            {"time": "2026-12-07 10:06:00", "project": "demo", "action": "rollback",
+             "version": "vA", "target": "20261207-100500"},
+        ])
+        items, _, _ = panel.history_report("demo", 50)
+        self.assertEqual(items[0]["version"], "vA")
+        self.assertFalse(items[0]["version_inferred"])
+
+
+class TestHistoryHttp(HttpBase):
+    """GET /api/history：按项目过滤 + counts，卡片上的「历史版本 N」靠它。"""
+
+    def write_history(self, recs):
+        d = os.path.join(self.tmp, "data")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "history.jsonl"), "w", encoding="utf-8") as f:
+            for r in recs:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    def test_filter_by_project(self):
+        self.write_history([
+            {"time": "2026-12-07 10:00:00", "project": "demo", "action": "deploy",
+             "version": "v1"},
+            {"time": "2026-12-07 10:01:00", "project": "other", "action": "deploy",
+             "version": "v2"},
+            {"time": "2026-12-07 10:02:00", "project": "demo", "action": "deploy",
+             "version": "v3"},
+        ])
+        code, body = self.get("/api/history?project=demo&limit=1")
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(len(data["items"]), 1)
+        self.assertEqual(data["items"][0]["version"], "v3")
+        self.assertEqual(data["counts"], {"demo": 2, "other": 1})
+
+    def test_unknown_project_returns_empty(self):
+        self.write_history([
+            {"time": "2026-12-07 10:00:00", "project": "demo", "action": "deploy",
+             "version": "v1"},
+        ])
+        code, body = self.get("/api/history?project=nope")
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertEqual(data["items"], [])
+        self.assertEqual(data["total"], 0)
+        self.assertEqual(data["counts"].get("demo"), 1)
+
+    def test_default_returns_recent_and_counts(self):
+        self.write_history([
+            {"time": "2026-12-07 10:00:00", "project": "demo", "action": "deploy",
+             "version": "v1"},
+        ])
+        code, body = self.get("/api/history")
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertEqual(len(data["items"]), 1)
+        self.assertIn("counts", data)
+        self.assertIn("total", data)
+
+    def test_legacy_rollback_gets_inferred_version(self):
+        """老回滚记录通过接口返回时就要带上「回滚到哪一版」。"""
+        self.write_history([
+            {"time": "2026-12-07 10:00:00", "project": "demo", "action": "deploy",
+             "version": "vA"},
+            {"time": "2026-12-07 10:05:00", "project": "demo", "action": "deploy",
+             "version": "vB"},
+            {"time": "2026-12-07 10:06:00", "project": "demo", "action": "rollback",
+             "version": "previous"},
+        ])
+        code, body = self.get("/api/history?project=demo")
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertEqual(data["items"][0]["version"], "vA")
+        self.assertTrue(data["items"][0]["version_inferred"])
+
+class TestMavenHomeNormalize(Base):
+    """Maven 目录：根目录 / bin / 可执行文件 三种写法都能识别。"""
+
+    def test_root_dir_kept(self):
+        self.assertEqual(panel.normalize_maven_home("D:/tool/apache-maven-3.8.8"),
+                         "D:/tool/apache-maven-3.8.8")
+
+    def test_bin_dir_stripped(self):
+        self.assertEqual(panel.normalize_maven_home(r"D:\tool\apache-maven-3.8.8\bin"),
+                         "D:/tool/apache-maven-3.8.8")
+
+    def test_mvn_executable_stripped(self):
+        self.assertEqual(panel.normalize_maven_home(r"D:\tool\apache-maven-3.8.8\bin\mvn"),
+                         "D:/tool/apache-maven-3.8.8")
+        self.assertEqual(panel.normalize_maven_home("D:/tool/apache-maven-3.8.8/bin/mvn.cmd"),
+                         "D:/tool/apache-maven-3.8.8")
+
+    def test_empty(self):
+        self.assertEqual(panel.normalize_maven_home(""), "")
+        self.assertEqual(panel.normalize_maven_home(None), "")
+
+    def test_settings_normalizes_stored_value(self):
+        panel.CFG["build"] = {"maven_home": r"D:\tool\apache-maven-3.8.8\bin\mvn"}
+        self.assertEqual(panel.build_settings()["maven_home"], "D:/tool/apache-maven-3.8.8")
+
+    def test_build_env_normalizes_project_override(self):
+        panel.CFG["build"] = {"maven_home": ""}
+        p = panel.normalize_project({
+            "id": "d", "hosts": ["h"], "maven_home": r"D:\tool\maven\bin\mvn"})
+        env = panel.resolve_build_env(p)
+        self.assertTrue(env["MAVEN_HOME"].replace("\\", "/").startswith("D:/tool/maven"))
+
+
+class TestHealth(Base):
+    """健康检查：发布门禁 + 非 web 项目（cmd / port / process）。"""
+
+    def p(self, **kw):
+        d = {"id": "demo", "hosts": ["h"], "deploy_mode": "service", "port": 9978}
+        d.update(kw)
+        return panel.normalize_project(d)
+
+    def fake_probe(self, ok, detail="", raw=""):
+        def _probe(project, host=None, attempts=1, fresh=True):
+            return {"ok": ok, "state": "healthy" if ok else "unhealthy",
+                    "detail": detail, "raw": raw, "attempt": 1, "latency_ms": 1}
+        return _probe
+
+    # ---- 配置 ----
+    def test_default_is_http_and_gate_on(self):
+        prj = self.p(port=8081)
+        self.assertEqual(prj["health_method"], "http")
+        self.assertTrue(prj["health_gate"])
+        self.assertEqual(prj["health_url"], "http://127.0.0.1:8081/health")
+        self.assertTrue(panel.health_spec(prj)["configured"])
+
+    def test_cmd_method_does_not_guess_url(self):
+        """非 web 项目：只填端口不该被当成"有 /health 的 web 服务"。"""
+        prj = self.p(health_method="cmd", port=9978)
+        self.assertEqual(prj["health_url"], "")
+        spec = panel.health_spec(prj)
+        self.assertEqual(spec["method"], "cmd")
+        self.assertFalse(spec["configured"], "没填命令就不该算配置好")
+        self.assertIn("未配置", panel.probe_health(prj, "h")["detail"])
+
+    def test_cmd_method_configured(self):
+        spec = panel.health_spec(self.p(health_method="cmd",
+                                        health_cmd="pgrep -f xxl-job-executor.jar"))
+        self.assertTrue(spec["configured"])
+        self.assertEqual(spec["cmd"], "pgrep -f xxl-job-executor.jar")
+
+    def test_port_method_inherits_project_port(self):
+        spec = panel.health_spec(self.p(health_method="port", port=9978))
+        self.assertTrue(spec["configured"])
+        self.assertEqual(spec["target"], "9978")
+
+    def test_port_method_explicit_port(self):
+        spec = panel.health_spec(self.p(health_method="port", health_port=18080))
+        self.assertEqual(spec["target"], "18080")
+
+    def test_process_method(self):
+        spec = panel.health_spec(self.p(health_method="process",
+                                        health_process="statistic-jar-with-dependencies.jar"))
+        self.assertTrue(spec["configured"])
+
+    def test_unknown_method_falls_back_to_http(self):
+        self.assertEqual(self.p(health_method="ping")["health_method"], "http")
+
+    def test_gate_off_is_kept(self):
+        self.assertFalse(self.p(health_gate=False)["health_gate"])
+
+    def test_validate_rejects_bad_method(self):
+        with self.assertRaises(ValueError):
+            panel.validate_project(self.p(health_method="carrier-pigeon"))
+
+    def test_validate_rejects_bad_port(self):
+        with self.assertRaises(ValueError):
+            panel.validate_project(self.p(health_method="port", health_port=70000))
+
+    def test_retries_are_clamped(self):
+        spec = panel.health_spec(self.p(health_retries=99999, health_interval=-3))
+        self.assertEqual(spec["retries"], 120)
+        self.assertEqual(spec["interval"], 0)
+
+    # ---- 脚本 ----
+    def test_remote_health_script_is_valid_bash(self):
+        bash = panel.find_bash()
+        if not bash:
+            self.skipTest("没有 bash")
+        path = os.path.join(self.tmp, "health.sh")
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(panel.REMOTE_HEALTH)
+        r = subprocess.run([bash, "-n", path], capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+
+    def test_remote_health_script_has_all_methods(self):
+        for name in ("probe_http", "probe_cmd", "probe_port", "probe_process"):
+            self.assertIn(name, panel.REMOTE_HEALTH)
+
+    def test_cmd_probe_runs_on_bash(self):
+        """真的跑一遍 cmd 方式：退出码决定结论。"""
+        bash = panel.find_bash()
+        if not bash:
+            self.skipTest("没有 bash")
+        root = to_posix(self.tmp)
+
+        def run(command):
+            spec = panel.health_spec(self.p(health_method="cmd", health_cmd=command))
+            path = os.path.join(self.tmp, "health.sh")
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(panel.health_script(spec))
+            return subprocess.run([bash, path, root, "cmd", "", "", "1", "0"],
+                                  capture_output=True)
+
+        ok = run("true")
+        self.assertEqual(ok.returncode, 0, ok.stderr.decode("utf-8", "replace"))
+        self.assertIn("HEALTH_STATE=healthy", ok.stdout.decode("utf-8", "replace"))
+
+        bad = run("false")
+        self.assertEqual(bad.returncode, 1, bad.stderr.decode("utf-8", "replace"))
+        self.assertIn("HEALTH_STATE=unhealthy", bad.stdout.decode("utf-8", "replace"))
+
+    def test_health_script_keeps_keywords_out_of_argv(self):
+        """关键字只进脚本正文：不能出现在探测脚本自己的命令行里。
+
+        否则 `pgrep -f <关键字>` 会命中执行探测的 bash，进程检查恒为健康。
+        """
+        spec = panel.health_spec(self.p(health_method="process",
+                                        health_process="my-worker.jar"))
+        script = panel.health_script(spec)
+        self.assertIn("my-worker.jar", script)
+        self.assertIn('PROC="${HEALTH_PROC:-}"', script)
+        self.assertNotIn('PROC="$6"', script, "进程关键字不能再从 argv 读")
+        self.assertNotIn('CMD="$4"', script, "健康命令不能再从 argv 读")
+
+    # ---- 探测结果解析 ----
+    def test_probe_parses_healthy_output(self):
+        prj = self.p(health_method="cmd", health_cmd="true")
+        out = ("健康检查方式：cmd（最多 1 次 / 间隔 2s）\n"
+               "    命令退出码 0\n"
+               "HEALTH_STATE=healthy\nHEALTH_METHOD=cmd\nHEALTH_ATTEMPT=2\n")
+        with mock.patch.object(panel, "run_remote_capture", return_value=(0, out)):
+            res = panel.probe_health(prj, "h", attempts=1, fresh=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["state"], "healthy")
+        self.assertEqual(res["attempt"], 2)
+        self.assertGreaterEqual(res["latency_ms"], 0)
+
+    def test_probe_parses_unhealthy_output(self):
+        prj = self.p(health_method="cmd", health_cmd="false")
+        out = ("    命令退出码 1 · boom\n"
+               "HEALTH_STATE=unhealthy\nHEALTH_METHOD=cmd\nHEALTH_ATTEMPT=3\n")
+        with mock.patch.object(panel, "run_remote_capture", return_value=(1, out)):
+            res = panel.probe_health(prj, "h", attempts=3, fresh=True)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["state"], "unhealthy")
+        self.assertIn("命令退出码 1", res["detail"])
+
+    def test_probe_ssh_failure_is_error_state(self):
+        prj = self.p(health_method="cmd", health_cmd="true")
+        with mock.patch.object(panel, "run_remote_capture", side_effect=OSError("ssh 断开")):
+            res = panel.probe_health(prj, "h", fresh=True)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["state"], "error")
+        self.assertIn("ssh 断开", res["detail"])
+
+    def test_probe_skips_remote_when_unconfigured(self):
+        prj = self.p(health_method="cmd")
+        with mock.patch.object(panel, "run_remote_capture") as m:
+            res = panel.probe_health(prj, "h")
+        m.assert_not_called()
+        self.assertEqual(res["state"], "unconfigured")
+
+    # ---- 发布门禁 ----
+    def test_gate_skips_when_unconfigured(self):
+        job = panel.Job("j1", "demo", "deploy", "发布")
+        with mock.patch.object(panel, "rollback_host") as rollback:
+            res = panel.check_health_gate(job, self.p(health_method="cmd"), "h")
+        self.assertIsNone(res)
+        rollback.assert_not_called()
+        self.assertTrue(any("未配置" in l for l in job.lines), job.lines)
+
+    def test_gate_passes_without_rollback(self):
+        job = panel.Job("j1", "demo", "deploy", "发布")
+        prj = self.p(health_method="cmd", health_cmd="true")
+        with mock.patch.object(panel, "probe_health", side_effect=self.fake_probe(True)), \
+                mock.patch.object(panel, "rollback_host") as rollback:
+            res = panel.check_health_gate(job, prj, "h")
+        self.assertTrue(res["ok"])
+        rollback.assert_not_called()
+
+    def test_gate_rolls_back_and_fails_job(self):
+        job = panel.Job("j1", "demo", "deploy", "发布")
+        prj = self.p(health_method="cmd", health_cmd="false")
+        with mock.patch.object(panel, "probe_health",
+                               side_effect=self.fake_probe(False, detail="命令退出码 1")), \
+                mock.patch.object(panel, "rollback_host") as rollback:
+            with self.assertRaises(panel.JobFailed) as ctx:
+                panel.check_health_gate(job, prj, "h")
+        rollback.assert_called_once()
+        self.assertIn("回滚", str(ctx.exception))
+
+    def test_gate_off_only_warns(self):
+        job = panel.Job("j1", "demo", "deploy", "发布")
+        prj = self.p(health_method="cmd", health_cmd="false", health_gate=False)
+        with mock.patch.object(panel, "probe_health",
+                               side_effect=self.fake_probe(False, detail="命令退出码 1")), \
+                mock.patch.object(panel, "rollback_host") as rollback:
+            res = panel.check_health_gate(job, prj, "h")
+        self.assertFalse(res["ok"])
+        rollback.assert_not_called()
+        self.assertTrue(any("门禁已关闭" in l for l in job.lines), job.lines)
+
+    # ---- 回滚之后 ----
+    def test_rollback_skips_probe_when_unconfigured(self):
+        job = panel.Job("j1", "demo", "rollback", "回滚")
+        prj = self.p(health_method="cmd")
+        with mock.patch.object(panel, "remote_exec"), \
+                mock.patch.object(panel, "record_history"), \
+                mock.patch.object(panel, "probe_health") as probe:
+            panel.runner_rollback(job, prj)
+        probe.assert_not_called()
+
+    def test_rollback_probes_and_reports_unhealthy(self):
+        """回滚先记账再探健康：回滚确实发生了，不能因为探失败就丢掉记录。"""
+        job = panel.Job("j1", "demo", "rollback", "回滚")
+        prj = self.p(health_method="cmd", health_cmd="false")
+        with mock.patch.object(panel, "remote_exec"), \
+                mock.patch.object(panel, "record_history") as record, \
+                mock.patch.object(panel, "probe_health",
+                                  return_value={"ok": False, "detail": "命令退出码 1"}):
+            with self.assertRaises(panel.JobFailed):
+                panel.runner_rollback(job, prj)
+        record.assert_called_once()
+
+
+class TestHealthHttp(HttpBase):
+    """GET /api/projects/<id>/health —— 页面上的健康状态靠它。"""
+
+    def test_health_unconfigured(self):
+        code, body = self.get("/api/projects/demo/health")
+        self.assertEqual(code, 200, body)
+        data = json.loads(body)
+        self.assertEqual(data["state"], "unconfigured")
+        self.assertFalse(data["ok"])
+        self.assertNotIn("raw", data, "接口不该把整段远端输出吐给前端")
+
+    def test_health_unknown_project_404(self):
+        code, _ = self.get("/api/projects/nope/health")
+        self.assertEqual(code, 404)
+
+    def test_health_shows_up_in_config(self):
+        self.get("/api/projects/demo/health")
+        code, body = self.get("/api/config")
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertEqual(data["projects"][0]["last_health"]["state"], "unconfigured")
+
+
+class TestJobLogs(Base):
+    """作业输出落盘：浏览器关了、面板重启了，那次的构建/部署输出还能查。"""
+
+    def make_job(self, jid):
+        job = panel.Job(jid, "demo", "deploy", "发布")
+        job.attach_log(panel.job_log_path(jid))
+        return job
+
+    def finish(self, job):
+        job.finish("success", 0)
+        job.close_log()
+        panel.write_job_meta(job)
+        return job
+
+    def test_log_file_has_timestamped_lines(self):
+        job = self.make_job("demo-1-1")
+        job.emit("==> 构建")
+        job.emit("    $ mvn package")
+        self.finish(job)
+        path = panel.job_log_path(job.id)
+        self.assertTrue(os.path.isfile(path), "emit 必须把输出写进日志文件")
+        text = open(path, encoding="utf-8").read()
+        self.assertRegex(text, r"\[\d{2}:\d{2}:\d{2}\] ==> 构建")
+        self.assertIn("mvn package", text)
+
+    def test_meta_written_after_finish(self):
+        job = self.make_job("demo-1-2")
+        job.emit("boom")
+        job.finish("failed", 1)
+        job.close_log()
+        panel.write_job_meta(job)
+        meta = json.load(open(panel.job_meta_path(job.id), encoding="utf-8"))
+        self.assertEqual(meta["project"], "demo")
+        self.assertEqual(meta["action"], "deploy")
+        self.assertEqual(meta["state"], "failed")
+        self.assertEqual(meta["exit_code"], 1)
+        self.assertEqual(meta["lines"], 1)
+        self.assertGreater(meta["size"], 0)
+        self.assertTrue(meta["started"])
+
+    def test_job_without_log_path_is_silent(self):
+        job = panel.Job("temp-1-1", "temp", "package", "打包")
+        job.emit("hello")
+        self.assertEqual(job.lines, ["hello"])
+
+    def test_read_job_log(self):
+        job = self.make_job("demo-1-3")
+        job.emit("line-a")
+        self.finish(job)
+        job.emit("late-line")           # close 之后不该再写
+        data = panel.read_job_log(job.id)
+        self.assertIsNotNone(data)
+        self.assertEqual(data["id"], job.id)
+        self.assertIn("line-a", data["text"])
+        self.assertNotIn("late-line", data["text"])
+        self.assertFalse(data["truncated"])
+
+    def test_read_missing_log_returns_none(self):
+        self.assertIsNone(panel.read_job_log("nope-1-1"))
+
+    def test_read_truncates_big_log(self):
+        job = self.make_job("demo-1-4")
+        job.emit("x" * 500)
+        self.finish(job)
+        data = panel.read_job_log(job.id, max_bytes=100)
+        self.assertTrue(data["truncated"])
+        self.assertLessEqual(len(data["text"]), 200)
+
+    def test_list_logs_filters_by_project(self):
+        j1 = self.finish(self.make_job("demo-1-5"))
+        job = panel.Job("other-1-1", "other", "package", "打包")
+        job.attach_log(panel.job_log_path(job.id))
+        job.emit("other")
+        self.finish(job)
+
+        ids = [i["id"] for i in panel.list_logs()]
+        self.assertIn(j1.id, ids)
+        self.assertIn("other-1-1", ids)
+        only = panel.list_logs(project="demo")
+        self.assertTrue(only)
+        self.assertTrue(all(i["project"] == "demo" for i in only))
+        self.assertNotIn("other-1-1", [i["id"] for i in only])
+
+    def test_list_logs_reports_running_job(self):
+        job = self.make_job("demo-9-1")
+        job.state = "running"
+        job.emit("streaming")
+        with mock.patch.dict(panel.JOBS, {job.id: job}, clear=False):
+            items = panel.list_logs(project="demo")
+        self.assertIn(job.id, [i["id"] for i in items])
+
+    def test_prune_keeps_newest(self):
+        ids = []
+        for i in range(4):
+            job = self.finish(self.make_job("demo-3-%d" % i))
+            ids.append(job.id)
+            os.utime(panel.job_log_path(job.id), (1000 + i, 1000 + i))
+        panel.prune_logs(keep=2)
+        left = sorted(n[:-4] for n in os.listdir(panel.logs_dir()) if n.endswith(".log"))
+        self.assertEqual(left, sorted(ids[2:]))
+        self.assertFalse(os.path.isfile(panel.job_meta_path(ids[0])), "元信息要跟着删")
+
+
+class TestLogsHttp(HttpBase):
+    """GET /api/logs —— 构建详情里的「查看日志」靠它。"""
+
+    def test_package_job_log_is_listed_and_readable(self):
+        code, data = self.post("/api/projects/demo/action/package")
+        self.assertEqual(code, 200, data)
+        job_id = data["job"]
+
+        import time as _t
+        for _ in range(200):
+            code, raw = self.get("/api/jobs/%s" % job_id)
+            self.assertEqual(code, 200)
+            if json.loads(raw)["state"] not in ("queued", "running"):
+                break
+            _t.sleep(0.1)
+
+        code, raw = self.get("/api/logs?project=demo")
+        self.assertEqual(code, 200)
+        items = json.loads(raw)["items"]
+        self.assertIn(job_id, [i["id"] for i in items])
+        entry = next(i for i in items if i["id"] == job_id)
+        self.assertEqual(entry["project"], "demo")
+        self.assertEqual(entry["state"], "success")
+
+        code, raw = self.get("/api/logs/%s" % job_id)
+        self.assertEqual(code, 200)
+        log = json.loads(raw)
+        self.assertIn("包路径", log["text"])
+        self.assertFalse(log["truncated"])
+
+    def test_missing_log_404(self):
+        code, _ = self.get("/api/logs/nope-1-1")
+        self.assertEqual(code, 404)
+
+
