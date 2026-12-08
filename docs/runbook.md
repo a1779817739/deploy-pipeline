@@ -21,8 +21,8 @@
 |---|---|
 | `panel/projects.json` | 项目、构建设置、SSH 密钥登记、最近一次部署 |
 | `panel/data/history.jsonl` | 发布 / 回滚历史（追加写） |
-| `panel/data/pkg/*.tar.gz` | 构建产物包，可清理 |
-| `panel/data/logs/<作业 id>.log` / `.json` | 每次作业的完整输出 + 元信息（留最近 200 个） |
+| `panel/data/pkg/*.tar.gz` | 构建产物包（按天数 + 每项目保底个数自动清理） |
+| `panel/data/logs/<作业 id>.log` / `.json` | 每次作业的完整输出 + 元信息（默认按天数保留，见下） |
 | `panel/.ssh-deploy/` | 仓库内密钥（已 gitignore） |
 
 **服务器（`remote_root`，默认 `/opt/apps/<项目>`）**
@@ -87,6 +87,8 @@ cd "$ROOT/app" && ./program.sh start
 |---|---|
 | 启动报「端口 8770 已被占用」 | 旧面板进程还在。`netstat -ano \| findstr :8770`，`taskkill /PID <pid> /F` 后再启动 |
 | 重启面板后作业不见了 | 正常：`JOBS`（排队/实时流）只在内存；输出已落盘在 `panel/data/logs/`，项目和历史在 `projects.json`、`data/history.jsonl` |
+| 日志 / 历史记录莫名少了很多 | 自动清理按 `retention.days`（默认 7 天）删过期项；启动输出与 `[retention]` 日志能看到清了什么。要留更久就调大天数，或设 0 关闭 |
+| 构建包不见了 | 默认超过 7 天且不在「每项目最新 3 个」里的会被删；历史详情会标「产物包已清理」。要留更久调 `retention.keep_pkg_days` / `keep_pkg_copies` |
 | 重启面板后项目没了 | 检查启动时的 `--config` 是否指向了别的 `projects.json` |
 | 想迁移面板 | 复制 `panel/projects.json`、`panel/data/`、`.ssh-deploy/` 到新机器同一路径 |
 | 页面改了代码没生效 | `panel.py` 是单进程，改完必须重启面板 |
@@ -234,8 +236,13 @@ ssh-keyscan -p 22 your-server.com 2>/dev/null | tee ci_known_hosts
 
 ## 三、磁盘与备份清理（两条路径通用原则）
 
-- 面板：`bak/app/` 受 `keep_releases` 限制（默认 5）；`data/pkg/` 需要手动清理，历史记录会显示「已清理」；
-  `data/logs/` 自动只留最近 200 个作业日志（单个上限 4 MB），一般不用管。
+- 面板：`bak/app/` 受 `keep_releases` 限制（默认 5）；
+  `data/logs/` 与 `data/history.jsonl` **自动只留最近 7 天**（`retention.days`，0 = 关闭）；
+  `data/pkg/` **自动按 7 天 + 每项目保底 3 个**清理（`keep_pkg_days` / `keep_pkg_copies`）。
+  面板启动时清一次、之后每 6 小时一次；想立刻清就点「构建环境 → 记录保留 → 立即清理」
+  （等价于 `POST /api/maintenance/prune`）。
+  清理日志里会打印 `[retention] 清理了 N 个作业日志、M 条历史记录、P 个构建包`，
+  启动输出里也有一行「记录保留：…」。
 - 服务器脚本：`releases/` 默认保留 `KEEP_RELEASES` 个，`current` 和 `previous` 不会被清理。
 - 检查残留：
 

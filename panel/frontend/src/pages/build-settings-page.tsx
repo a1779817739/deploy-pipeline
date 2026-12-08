@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Save,
   Terminal,
+  Trash2,
   XCircle,
   type LucideIcon,
 } from 'lucide-react';
@@ -35,6 +36,8 @@ import type {
   BuildSettings,
   BuildSettingsInput,
   ProbeResult,
+  PruneResult,
+  RetentionSettings,
 } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
@@ -58,6 +61,24 @@ function settingsMatch(left: BuildSettingsInput, right: BuildSettingsInput): boo
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+type RetentionForm = {
+  days: string;
+  keep_pkg_days: string;
+  keep_pkg_copies: string;
+};
+
+/**
+ * 保留策略表单：字符串化以便编辑；没配置过就用面板默认 7 天 / 7 天 / 3 个。
+ * 后端在缺字段时也是回落到这三个默认值，两边保持一致。
+ */
+function retentionForm(settings?: RetentionSettings): RetentionForm {
+  return {
+    days: String(settings?.days ?? 7),
+    keep_pkg_days: String(settings?.keep_pkg_days ?? 7),
+    keep_pkg_copies: String(settings?.keep_pkg_copies ?? 3),
+  };
 }
 
 function ProbeStatusCard({
@@ -128,17 +149,26 @@ function ProbeStatusCard({
 }
 
 export default function BuildSettingsPage() {
-  const { build, saveBuildSettings, probeBuildSettings } = usePanel();
+  const { config, build, saveBuildSettings, probeBuildSettings, saveRetentionSettings, pruneRecords } = usePanel();
   const [form, setForm] = useState<BuildSettings>(() => ({ ...build }));
   const [probe, setProbe] = useState<BuildProbe | null>(null);
   const [checkedAt, setCheckedAt] = useState<Date | null>(null);
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
   const [error, setError] = useState('');
+  // 记录保留（作业日志 / 历史记录 / 构建包）—— 没配置过就用面板默认值 7 / 7 / 3
+  const [retention, setRetention] = useState(() => retentionForm(config.retention));
+  const [savingRetention, setSavingRetention] = useState(false);
+  const [pruning, setPruning] = useState(false);
+  const [lastPruned, setLastPruned] = useState<PruneResult | null>(null);
 
   useEffect(() => {
     setForm({ ...build });
   }, [build]);
+
+  useEffect(() => {
+    setRetention(retentionForm(config.retention));
+  }, [config.retention?.days, config.retention?.keep_pkg_days, config.retention?.keep_pkg_copies]);
 
   const payload = useMemo<BuildSettingsInput>(() => normalizeSettings(form), [form]);
   const dirty = !settingsMatch(payload, build);
@@ -148,6 +178,10 @@ export default function BuildSettingsPage() {
   function updateField(field: keyof BuildSettings, value: string) {
     setForm((current) => ({ ...current, [field]: value }));
     if (error) setError('');
+  }
+
+  function updateRetention(field: keyof RetentionForm, value: string) {
+    setRetention((current) => ({ ...current, [field]: value }));
   }
 
   async function handleSave(event: FormEvent<HTMLFormElement>) {
@@ -191,6 +225,49 @@ export default function BuildSettingsPage() {
       toast.error('检测失败：' + message);
     } finally {
       setProbing(false);
+    }
+  }
+
+  async function handleSaveRetention() {
+    if (savingRetention || pruning) return;
+    const days = Number.parseInt(retention.days, 10);
+    const pkgDays = Number.parseInt(retention.keep_pkg_days, 10);
+    const pkgCopies = Number.parseInt(retention.keep_pkg_copies, 10);
+    if (![days, pkgDays, pkgCopies].every((value) => Number.isFinite(value) && value >= 0)) {
+      toast.error('保留天数必须是 0 或正整数（0 = 不清理）');
+      return;
+    }
+    if (days > 3650 || pkgDays > 3650 || pkgCopies > 100) {
+      toast.error('天数最多 3650，构建包保底个数最多 100');
+      return;
+    }
+    setSavingRetention(true);
+    try {
+      const saved = await saveRetentionSettings({
+        days,
+        keep_pkg_days: pkgDays,
+        keep_pkg_copies: pkgCopies,
+      });
+      setRetention(retentionForm(saved));
+      toast.success('保留策略已保存');
+    } catch (saveRetentionError) {
+      toast.error('保存失败：' + errorMessage(saveRetentionError));
+    } finally {
+      setSavingRetention(false);
+    }
+  }
+
+  async function handlePrune() {
+    if (savingRetention || pruning) return;
+    setPruning(true);
+    try {
+      const pruned = await pruneRecords();
+      setLastPruned(pruned);
+      toast.success(`清理完成：日志 ${pruned.logs} 个、历史记录 ${pruned.history} 条`);
+    } catch (pruneError) {
+      toast.error('清理失败：' + errorMessage(pruneError));
+    } finally {
+      setPruning(false);
     }
   }
 
@@ -410,6 +487,101 @@ export default function BuildSettingsPage() {
                 上次检测：{formatDateTime(checkedAt)}
               </span>
             ) : null}
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Trash2 className="size-4 text-primary" aria-hidden="true" />
+            记录保留
+          </CardTitle>
+          <CardDescription>
+            面板会按下面的策略自动清理历史数据：启动时清一次，之后每 6 小时清一次，也可以随时立即清理。
+            没配置过就用默认值 <strong className="text-foreground">7 天 / 7 天 / 3 个</strong>。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="space-y-2">
+              <Label htmlFor="retention-days">作业日志与历史记录（天）</Label>
+              <Input
+                id="retention-days"
+                type="number"
+                min={0}
+                max={3650}
+                value={retention.days}
+                onChange={(event) => updateRetention('days', event.target.value)}
+              />
+              <p className="text-xs leading-5 text-muted-foreground">
+                <code className="font-mono">data/logs</code>、<code className="font-mono">data/history.jsonl</code>；0 = 不清理
+              </p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="retention-pkg-days">构建包保留（天）</Label>
+              <Input
+                id="retention-pkg-days"
+                type="number"
+                min={0}
+                max={3650}
+                value={retention.keep_pkg_days}
+                onChange={(event) => updateRetention('keep_pkg_days', event.target.value)}
+              />
+              <p className="text-xs leading-5 text-muted-foreground">
+                <code className="font-mono">data/pkg/*.tar.gz</code>；0 = 不按天数删
+              </p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="retention-pkg-copies">每个项目至少保留（个）</Label>
+              <Input
+                id="retention-pkg-copies"
+                type="number"
+                min={0}
+                max={100}
+                value={retention.keep_pkg_copies}
+                onChange={(event) => updateRetention('keep_pkg_copies', event.target.value)}
+              />
+              <p className="text-xs leading-5 text-muted-foreground">构建包兜底：不管多旧，最新 N 个不删</p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              onClick={() => void handleSaveRetention()}
+              disabled={savingRetention || pruning}
+            >
+              {savingRetention ? <Spinner size="sm" label="正在保存保留策略" /> : <Save aria-hidden="true" />}
+              {savingRetention ? '保存中…' : '保存'}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void handlePrune()}
+              disabled={savingRetention || pruning}
+            >
+              {pruning ? <Spinner size="sm" label="正在清理" /> : <Trash2 aria-hidden="true" />}
+              {pruning ? '清理中…' : '立即清理'}
+            </Button>
+          </div>
+
+          <div className="rounded-xl border bg-muted/30 px-4 py-3 text-xs leading-5 text-muted-foreground">
+            {lastPruned ? (
+              <>
+                上次清理（日志/历史保留 {lastPruned.days} 天）：删除作业日志{' '}
+                <strong className="text-foreground">{lastPruned.logs}</strong> 个、历史记录{' '}
+                <strong className="text-foreground">{lastPruned.history}</strong> 条（剩余{' '}
+                <strong className="text-foreground">{lastPruned.history_kept}</strong> 条）、构建包{' '}
+                <strong className="text-foreground">{lastPruned.pkg}</strong> 个。
+              </>
+            ) : (
+              <span className="flex items-start gap-2">
+                <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                构建包删掉后，对应历史记录会显示「产物包已清理」；回滚与重新发布都不依赖本地包（回滚用服务器上的
+                <code className="mx-1 font-mono">bak/app</code>，发布每次重新构建）。
+              </span>
+            )}
           </div>
         </CardContent>
       </Card>

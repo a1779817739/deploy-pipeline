@@ -30,9 +30,12 @@ import type {
   ProjectHealth,
   ProjectInput,
   ProjectStatus,
+  PruneResponse,
+  RetentionSettings,
   SaveBuildResponse,
   SaveKeyResponse,
   SaveProjectResponse,
+  SaveRetentionResponse,
   SSHKeyInput,
   TestKeyResponse,
 } from './types';
@@ -299,6 +302,30 @@ export async function probeBuild(
 ): Promise<BuildProbe> {
   if (settings !== undefined) await saveBuild(settings, signal);
   return loadBuild(signal);
+}
+
+/**
+ * 保存保留策略（作业日志 / 历史记录 / 构建包）。
+ * 只传要改的字段，后端其余保持不动；未配置的字段由后端回落到默认值。
+ */
+export async function saveRetention(
+  settings: Partial<RetentionSettings>,
+  signal?: AbortSignal,
+): Promise<SaveRetentionResponse> {
+  return request<SaveRetentionResponse>('/api/retention', {
+    method: 'POST',
+    body: settings,
+    signal,
+  });
+}
+
+/** 立即清理一次过期记录。 */
+export async function pruneNow(signal?: AbortSignal): Promise<PruneResponse> {
+  return request<PruneResponse>('/api/maintenance/prune', {
+    method: 'POST',
+    body: {},
+    signal,
+  });
 }
 
 export async function saveKey(

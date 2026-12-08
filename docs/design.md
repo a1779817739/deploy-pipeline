@@ -85,9 +85,13 @@ panel.py（Python 3 标准库）
 |---|---|---|
 | 项目 / 构建设置 / SSH 密钥登记 / 最近部署 | `panel/projects.json` | 每次保存用 `.tmp` + `os.replace` 原子替换 |
 | 发布与回滚历史 | `panel/data/history.jsonl` | 每次成功发布 / 回滚追加一行 JSON |
-| 构建产物包 | `panel/data/pkg/*.tar.gz` | 可清理；历史详情会显示「已清理」 |
+| 构建产物包 | `panel/data/pkg/*.tar.gz` | 按 `retention.keep_pkg_days` 天 + 每项目保底 `keep_pkg_copies` 个自动清理；历史详情会显示「已清理」 |
 | 作业输出（构建 / 部署全过程） | `panel/data/logs/<作业 id>.log` + `.json` | 每行带北京时间时分秒；留最近 200 个，单个超 4 MB 停止追加；历史详情「查看日志」可回看 |
 | 运行中的作业 / 排队状态 / SSE 流 | 内存 `JOBS` | 面板重启即丢失；发布中途重启会中断任务（已产出的日志仍在 `data/logs/`） |
+
+> **记录保留**：`data/logs/` 与 `data/history.jsonl` 默认只留最近 7 天（`retention.days`，0 = 不清理）；
+> 构建包 `data/pkg/` 默认超过 7 天删、但每个项目最新 3 个永远保留（`keep_pkg_days` / `keep_pkg_copies`）。
+> 面板启动时清一次、之后每 6 小时清一次，也可在「构建环境 → 记录保留」立即清理。
 
 > `projects.json` 和 `data/` 都在 `.gitignore` 中：本机重启保留，换机器或重新 clone 不保留。
 > 备份 / 迁移面板时复制 `panel/projects.json`、`panel/data/`、`.ssh-deploy/`。

@@ -13,6 +13,7 @@ deploy-panel 的单元测试 / 冒烟测试。
 """
 
 import datetime
+import http.client
 import io
 import json
 import os
@@ -23,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -1618,5 +1620,296 @@ class TestLogsHttp(HttpBase):
     def test_missing_log_404(self):
         code, _ = self.get("/api/logs/nope-1-1")
         self.assertEqual(code, 404)
+
+
+class TestRetention(Base):
+    """记录保留：作业日志和历史记录只留最近 N 天。"""
+
+    def make_log(self, jid, mtime):
+        log = panel.job_log_path(jid)
+        meta = panel.job_meta_path(jid)
+        for path in (log, meta):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("x")
+            os.utime(path, (mtime, mtime))
+        return log, meta
+
+    def write_history(self, records):
+        path = panel.history_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return path
+
+    def beijing_stamp(self, days_ago):
+        now = datetime.datetime.now(panel.BJ_TZ).replace(tzinfo=None)
+        return (now - datetime.timedelta(days=days_ago)).strftime("%Y-%m-%d %H:%M:%S")
+
+    def test_retention_days_default_and_fallback(self):
+        panel.CFG.pop("retention", None)
+        self.assertEqual(panel.retention_days(), 7)
+        panel.CFG["retention"] = {"days": "30"}
+        self.assertEqual(panel.retention_days(), 30)
+        panel.CFG["retention"] = {"days": -1}
+        self.assertEqual(panel.retention_days(), 7)
+        panel.CFG["retention"] = {"days": "abc"}
+        self.assertEqual(panel.retention_days(), 7)
+        panel.CFG["retention"] = {"days": 0}
+        self.assertEqual(panel.retention_days(), 0)
+
+    def test_prune_old_logs_by_age(self):
+        panel.CFG["retention"] = {"days": 7}
+        now = time.time()
+        old_log, old_meta = self.make_log("demo-old-1", now - 8 * 86400)
+        new_log, new_meta = self.make_log("demo-new-1", now - 2 * 86400)
+
+        self.assertEqual(panel.prune_old_logs(now=now), 1)
+        self.assertFalse(os.path.exists(old_log), "超过 7 天的作业日志要删掉")
+        self.assertFalse(os.path.exists(old_meta), "配套的 .json 也要删")
+        self.assertTrue(os.path.exists(new_log))
+        self.assertTrue(os.path.exists(new_meta))
+
+    def test_prune_disabled_keeps_everything(self):
+        panel.CFG["retention"] = {"days": 0}
+        old_log, old_meta = self.make_log("demo-old-2", time.time() - 30 * 86400)
+        self.assertEqual(panel.prune_old_logs(), 0)
+        self.assertTrue(os.path.exists(old_log))
+        self.assertTrue(os.path.exists(old_meta))
+
+    def test_prune_history_keeps_recent(self):
+        panel.CFG["retention"] = {"days": 7}
+        path = self.write_history([
+            {"time": self.beijing_stamp(10), "project": "demo", "action": "deploy", "version": "old"},
+            {"time": self.beijing_stamp(3), "project": "demo", "action": "deploy", "version": "new"},
+            {"time": "坏时间", "project": "demo", "action": "deploy", "version": "weird"},
+        ])
+
+        kept, removed = panel.prune_history()
+        self.assertEqual((kept, removed), (2, 1))
+        versions = [json.loads(line)["version"]
+                    for line in open(path, encoding="utf-8").read().splitlines()]
+        self.assertEqual(versions, ["new", "weird"], "近 7 天的保留，时间解析不出来的也保留")
+
+    def test_prune_history_disabled(self):
+        panel.CFG["retention"] = {"days": 0}
+        path = self.write_history([
+            {"time": self.beijing_stamp(100), "project": "demo", "action": "deploy", "version": "old"},
+        ])
+        self.assertEqual(panel.prune_history(), (0, 0))
+        self.assertEqual(len(open(path, encoding="utf-8").read().splitlines()), 1)
+
+    def test_prune_history_missing_file(self):
+        panel.CFG["retention"] = {"days": 7}
+        try:
+            os.remove(panel.history_path())
+        except OSError:
+            pass
+        self.assertEqual(panel.prune_history(), (0, 0))
+
+    def test_prune_expired_summary(self):
+        panel.CFG["retention"] = {"days": 7}
+        now = time.time()
+        self.make_log("demo-old-3", now - 9 * 86400)
+        self.write_history([
+            {"time": self.beijing_stamp(9), "project": "demo", "action": "deploy", "version": "old"},
+            {"time": self.beijing_stamp(1), "project": "demo", "action": "deploy", "version": "new"},
+        ])
+        got = panel.prune_expired()
+        self.assertEqual(got["days"], 7)
+        self.assertEqual(got["logs"], 1)
+        self.assertEqual(got["history"], 1)
+        self.assertEqual(got["history_kept"], 1)
+        self.assertEqual(got["pkg"], 0)
+
+    def test_prune_expired_disabled(self):
+        panel.CFG["retention"] = {"days": 0, "keep_pkg_days": 0, "keep_pkg_copies": 0}
+        self.make_log("demo-old-4", time.time() - 30 * 86400)
+        got = panel.prune_expired()
+        self.assertEqual(got, {"days": 0, "logs": 0, "history": 0,
+                               "history_kept": 0, "pkg": 0})
+
+
+class TestPkgRetention(Base):
+    """构建包：按天删 + 每个项目至少留最近 N 个（两条同时生效）。"""
+
+    def make_pkg(self, pid, ident, mtime, size=16):
+        name = "%s-20261208-010101-%s.tar.gz" % (pid, ident)
+        path = os.path.join(panel.data_dir(), "pkg", name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"x" * size)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def pkg_names(self):
+        d = os.path.join(panel.data_dir(), "pkg")
+        try:
+            return sorted(os.listdir(d))
+        except OSError:
+            return []
+
+    def test_pkg_name_parsing(self):
+        cases = {
+            "video3g-20261207-011737-a0cdc93.tar.gz": "video3g",
+            "statistics-server-20261207-034328-4dd1d8d.tar.gz": "statistics-server",
+            "statistical-analysis-executor-20261208-020800-d2bc225.tar.gz": "statistical-analysis-executor",
+            "manual-backup.tar.gz": "",
+            "notes.txt": "",
+        }
+        for name, expected in cases.items():
+            self.assertEqual(panel.pkg_project_of(name), expected, name)
+
+    def test_keeps_newest_even_if_all_expired(self):
+        panel.CFG["retention"] = {"keep_pkg_days": 7, "keep_pkg_copies": 3}
+        now = time.time()
+        for i, days in enumerate([40, 30, 20, 10, 9, 8]):     # 全部超过 7 天
+            self.make_pkg("demo", "aaaa00%d" % i, now - days * 86400)
+        self.assertEqual(panel.prune_pkg(), 3, "6 个里只删最旧的 3 个，保底留 3 个")
+        self.assertEqual(len(self.pkg_names()), 3)
+
+    def test_recent_packages_never_deleted(self):
+        panel.CFG["retention"] = {"keep_pkg_days": 7, "keep_pkg_copies": 3}
+        now = time.time()
+        for i, days in enumerate([1, 2, 3, 4, 5, 6]):         # 都没超 7 天
+            self.make_pkg("demo", "bbbb00%d" % i, now - days * 86400)
+        self.assertEqual(panel.prune_pkg(), 0)
+        self.assertEqual(len(self.pkg_names()), 6)
+
+    def test_copies_zero_deletes_only_expired(self):
+        panel.CFG["retention"] = {"keep_pkg_days": 7, "keep_pkg_copies": 0}
+        now = time.time()
+        for i, days in enumerate([1, 2, 9, 10]):
+            self.make_pkg("demo", "cccc00%d" % i, now - days * 86400)
+        self.assertEqual(panel.prune_pkg(), 2)
+
+    def test_days_zero_keeps_only_copies(self):
+        panel.CFG["retention"] = {"keep_pkg_days": 0, "keep_pkg_copies": 2}
+        now = time.time()
+        for i, days in enumerate([1, 2, 3, 4]):
+            self.make_pkg("demo", "dddd00%d" % i, now - days * 86400)
+        self.assertEqual(panel.prune_pkg(), 2, "不按天数，只留最新 2 个")
+
+    def test_both_zero_is_noop(self):
+        panel.CFG["retention"] = {"keep_pkg_days": 0, "keep_pkg_copies": 0}
+        self.make_pkg("demo", "eeee000", time.time() - 100 * 86400)
+        self.assertEqual(panel.prune_pkg(), 0)
+        self.assertEqual(len(self.pkg_names()), 1)
+
+    def test_unknown_packages_are_untouched(self):
+        panel.CFG["retention"] = {"keep_pkg_days": 1, "keep_pkg_copies": 1}
+        path = os.path.join(panel.data_dir(), "pkg", "manual-backup.tar.gz")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"x")
+        os.utime(path, (time.time() - 100 * 86400,) * 2)
+        self.assertEqual(panel.prune_pkg(), 0)
+        self.assertTrue(os.path.exists(path), "认不出项目的包不能动")
+
+    def test_floors_are_per_project(self):
+        panel.CFG["retention"] = {"keep_pkg_days": 7, "keep_pkg_copies": 2}
+        now = time.time()
+        for i, days in enumerate([1, 8, 9]):
+            self.make_pkg("demo", "ffff00%d" % i, now - days * 86400)
+        for i, days in enumerate([1, 8, 9]):
+            self.make_pkg("other", "gggg00%d" % i, now - days * 86400)
+        # 每个项目各留最新 2 个，各删 1 个超期的最旧包
+        self.assertEqual(panel.prune_pkg(), 2)
+        self.assertEqual(len(self.pkg_names()), 4)
+
+    def test_prune_expired_includes_packages(self):
+        panel.CFG["retention"] = {"days": 7, "keep_pkg_days": 7, "keep_pkg_copies": 1}
+        now = time.time()
+        for i, days in enumerate([8, 9]):
+            self.make_pkg("demo", "hhhh00%d" % i, now - days * 86400)
+        got = panel.prune_expired()
+        self.assertEqual(got["pkg"], 1)
+
+
+class TestRetentionHttp(HttpBase):
+    """记录保留的读取 / 修改 / 立即清理接口。"""
+
+    def test_config_exposes_retention(self):
+        code, raw = self.get("/api/config")
+        self.assertEqual(code, 200)
+        retention = json.loads(raw)["retention"]
+        self.assertEqual(retention["days"], 7)
+        self.assertEqual(retention["keep_pkg_days"], 7)
+        self.assertEqual(retention["keep_pkg_copies"], 3)
+
+    def test_save_retention(self):
+        code, data = self.post("/api/retention", {"days": 3, "keep_pkg_days": 5, "keep_pkg_copies": 1})
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data["retention"], {"days": 3, "keep_pkg_days": 5, "keep_pkg_copies": 1})
+        code, raw = self.get("/api/config")
+        self.assertEqual(json.loads(raw)["retention"]["days"], 3)
+
+    def test_save_retention_partial_keeps_others(self):
+        code, _ = self.post("/api/retention", {"days": 4})
+        self.assertEqual(code, 200)
+        code, data = self.post("/api/retention", {"keep_pkg_copies": 2})
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data["retention"]["days"], 4, "只改一个字段不能把别的重置")
+        self.assertEqual(data["retention"]["keep_pkg_copies"], 2)
+
+    def test_save_retention_rejects_bad_values(self):
+        for payload in ({"days": -5}, {"days": 5000}, {"days": "abc"},
+                        {"keep_pkg_copies": 200}, {"keep_pkg_days": -1}, {}):
+            code, data = self.post("/api/retention", payload)
+            self.assertEqual(code, 400, "%r 应被拒绝：%s" % (payload, data))
+
+    def test_prune_endpoint(self):
+        code, data = self.post("/api/maintenance/prune", {})
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["pruned"]["days"], 7)
+        self.assertIn("pkg", data["pruned"])
+
+
+class TestKeepAlive(HttpBase):
+    """POST 必须把请求体读干净。
+
+    服务端是 HTTP/1.1 长连接；请求体没读走就会留在 socket 里，
+    被当成下一个请求的请求行 → `Unsupported method ('{}GET')`。
+    """
+
+    def test_post_then_get_on_same_connection(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            body = json.dumps({})
+            conn.request("POST", "/api/maintenance/prune", body=body,
+                         headers={"Content-Type": "application/json"})
+            first = conn.getresponse()
+            first_status, first_body = first.status, first.read()
+            self.assertEqual(first_status, 200, first_body[:300])
+
+            conn.request("GET", "/api/config")
+            second = conn.getresponse()
+            second_status, second_body = second.status, second.read()
+            self.assertEqual(second_status, 200, second_body[:300])
+            data = json.loads(second_body)
+            self.assertIn("projects", data)
+        finally:
+            conn.close()
+
+    def test_two_posts_then_get_on_same_connection(self):
+        """body 缓存必须每个请求重置：否则第二个 POST 会拿到第一个的 body。"""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            for payload in ({"days": 7}, {"keep_pkg_copies": 3}):
+                conn.request("POST", "/api/retention", body=json.dumps(payload),
+                             headers={"Content-Type": "application/json"})
+                response = conn.getresponse()
+                status, body = response.status, response.read()
+                self.assertEqual(status, 200, body[:300])
+
+            conn.request("GET", "/api/config")
+            third = conn.getresponse()
+            status, body = third.status, third.read()
+            self.assertEqual(status, 200, body[:300])
+            self.assertEqual(json.loads(body)["retention"]["keep_pkg_copies"], 3)
+        finally:
+            conn.close()
+
 
 

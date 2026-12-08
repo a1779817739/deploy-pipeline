@@ -22,11 +22,13 @@ import {
   loadKeys,
   openJobStream,
   probeBuild,
+  pruneNow,
   refreshStatus,
   runAction,
   saveBuild,
   saveKey,
   saveProject as apiSaveProject,
+  saveRetention,
   setToken,
   testKey,
 } from '@/lib/api';
@@ -46,6 +48,8 @@ import type {
   ProjectHealth,
   ProjectInput,
   ProjectStatus,
+  PruneResult,
+  RetentionSettings,
   SSHKey,
   SSHKeyInput,
   TestKeyResponse,
@@ -95,6 +99,10 @@ type PanelContextValue = {
   runProjectAction: (project: Project, action: ProjectAction, target?: string) => Promise<void>;
   saveBuildSettings: (settings: BuildSettingsInput) => Promise<BuildSettings>;
   probeBuildSettings: (settings?: BuildSettingsInput) => Promise<BuildProbe>;
+  /** 记录保留（作业日志 / 历史 / 构建包），只传要改的字段。 */
+  saveRetentionSettings: (settings: Partial<RetentionSettings>) => Promise<RetentionSettings>;
+  /** 立即清理一次过期记录，返回清理统计。 */
+  pruneRecords: () => Promise<PruneResult>;
   saveSSHKey: (key: SSHKeyInput) => Promise<SSHKey>;
   removeSSHKey: (keyId: string) => Promise<void>;
   testSSHKey: (keyId: string, host?: string) => Promise<TestKeyResponse>;
@@ -482,6 +490,17 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     return response;
   }, []);
 
+  const saveRetentionSettings = useCallback(async (settings: Partial<RetentionSettings>) => {
+    const response = await saveRetention(settings);
+    setConfig((current) => ({ ...current, retention: response.retention }));
+    return response.retention;
+  }, []);
+
+  const pruneRecords = useCallback(async () => {
+    const response = await pruneNow();
+    return response.pruned;
+  }, []);
+
   const saveSSHKey = useCallback(async (key: SSHKeyInput) => {
     const response = await saveKey(key);
     await reloadKeys();
@@ -541,6 +560,8 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     runProjectAction,
     saveBuildSettings,
     probeBuildSettings,
+    saveRetentionSettings,
+    pruneRecords,
     saveSSHKey,
     removeSSHKey,
     testSSHKey,
@@ -556,7 +577,8 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     config, projects, statuses, health, jobs, history, historyCounts, historyTotal, keys, sshDir,
     build, loading, refreshing, error, lastUpdated, logSession, refreshAll, refreshProject,
     refreshHealth, loadProjectHistory, saveProject, removeProject, runProjectAction, saveBuildSettings,
-    probeBuildSettings, saveSSHKey, removeSSHKey, testSSHKey, generateSSHKey, reloadKeys,
+    probeBuildSettings, saveRetentionSettings, pruneRecords, saveSSHKey, removeSSHKey, testSSHKey,
+    generateSSHKey, reloadKeys,
     closeLog, clearLog, cancelActiveJob, projectOrder, moveProject, reorderProject,
   ]);
 

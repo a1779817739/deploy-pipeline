@@ -193,6 +193,39 @@ export interface PanelConfig {
   build: BuildSettings;
   projects: Project[];
   actions: Record<ProjectAction, string>;
+  /** 作业日志 / 历史记录 / 构建包的保留策略（未配置时用面板默认值） */
+  retention?: RetentionSettings;
+}
+
+/**
+ * 保留策略：
+ * - days             作业日志与历史记录留几天（0 = 不清理）
+ * - keep_pkg_days    构建包留几天（0 = 不按天数删）
+ * - keep_pkg_copies  每个项目至少保留最近几个构建包（0 = 不保底）
+ */
+export interface RetentionSettings {
+  days: number;
+  keep_pkg_days: number;
+  keep_pkg_copies: number;
+}
+
+/** 一次过期记录清理的结果。 */
+export interface PruneResult {
+  days: number;
+  logs: number;
+  history: number;
+  history_kept: number;
+  pkg: number;
+}
+
+export interface SaveRetentionResponse {
+  ok: true;
+  retention: RetentionSettings;
+}
+
+export interface PruneResponse {
+  ok: true;
+  pruned: PruneResult;
 }
 
 export interface ProjectStatus {

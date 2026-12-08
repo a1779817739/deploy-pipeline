@@ -67,6 +67,8 @@ def bj_iso():
 def bj_str(ts):
     """epoch 秒 → 北京时间 "YYYY-MM-DD HH:MM:SS"。"""
     return datetime.datetime.fromtimestamp(ts, BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
 # 健康检查方式：
 #   http    —— 轮询 URL，2xx/3xx 算健康（只适合真有 /health 的 web 服务）
 #   cmd     —— 在服务器上执行一条命令，退出码 0 算健康（非 web 项目最通用）
@@ -108,6 +110,10 @@ DEFAULT_CONFIG = {
     # SSH 密钥库：登记一次，多个项目复用。
     # 只存路径和元信息，绝不存私钥内容。
     "ssh_keys": [],
+    # 记录保留：作业日志（data/logs）与发布/回滚历史（data/history.jsonl）
+    # 只留最近 N 天。面板启动时清一次，之后每 6 小时清一次；0 = 关掉自动清理。
+    # 构建包（data/pkg）另有两个旋钮：按天删 + 每个项目至少留最近几个。
+    "retention": {"days": 7, "keep_pkg_days": 7, "keep_pkg_copies": 3},
     "projects": [],
 }
 
@@ -2894,6 +2900,244 @@ def history_report(project_id=None, limit=100):
 
 
 # --------------------------------------------------------------------------
+# 记录保留（定时清理）
+# --------------------------------------------------------------------------
+#
+# 面板会一直往磁盘写两样东西：data/logs/ 下的作业日志、data/history.jsonl 里的
+# 发布/回滚记录。它们只对"最近出过什么事"有用，留太久纯占地方。
+# 默认只留最近 7 天：
+#   * 面板启动时清一次；
+#   * 之后每 6 小时清一次（数据量小，不需要 cron）；
+#   * 手动「立即清理」走 POST /api/maintenance/prune。
+# 天数写在 projects.json 的 retention.days，0 = 关掉自动清理。
+
+RETENTION_DAYS = 7
+RETENTION_INTERVAL = 6 * 3600
+
+
+def retention_days():
+    """保留天数：0 = 不清理；非法值退回默认 7 天。"""
+    raw = (CFG.get("retention") or {}).get("days", RETENTION_DAYS)
+    try:
+        days = int(raw)
+    except (TypeError, ValueError):
+        days = RETENTION_DAYS
+    if days < 0:
+        days = RETENTION_DAYS
+    return min(days, 3650)
+
+
+def _retention_int(key, default, upper):
+    raw = (CFG.get("retention") or {}).get(key, default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    if value < 0:
+        return default
+    return min(value, upper)
+
+
+def retention_pkg_days():
+    """构建包按天保留（0 = 不按天数删）。"""
+    return _retention_int("keep_pkg_days", RETENTION_DAYS, 3650)
+
+
+def retention_pkg_copies():
+    """每个项目至少保留最近几个构建包（0 = 不保底）。"""
+    return _retention_int("keep_pkg_copies", 3, 100)
+
+
+def prune_old_logs(days=None, now=None):
+    """删掉超过保留期的作业日志（.log 与配套 .json）。返回删掉的作业条数。"""
+    days = retention_days() if days is None else days
+    if days <= 0:
+        return 0
+    cutoff = (now or time.time()) - days * 86400
+    d = logs_dir()
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return 0
+
+    removed = 0
+    for name in names:
+        if not name.endswith(".log"):
+            continue
+        path = os.path.join(d, name)
+        try:
+            if os.path.getmtime(path) >= cutoff:
+                continue
+        except OSError:
+            continue
+        for victim in (path, path[:-4] + ".json"):
+            try:
+                os.remove(victim)
+            except OSError:
+                pass
+        removed += 1
+    return removed
+
+
+def parse_history_time(value):
+    """历史记录里的 time 是北京时间 'YYYY-MM-DD HH:MM:SS'。"""
+    try:
+        return datetime.datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+# 构建包文件名：<项目>-<版本>.tar.gz，版本是 YYYYMMDD-HHMMSS-<7~40 位标识>
+PKG_RE = re.compile(r"^(?P<pid>[a-z][a-z0-9-]*)-(?P<ver>\d{8}-\d{6}-[0-9A-Za-z]{7,40})\.tar\.gz$")
+
+
+def pkg_project_of(name):
+    """从「<项目>-<版本>.tar.gz」里取项目 id；认不出来返回空（这种包一律不碰）。"""
+    m = PKG_RE.match(name or "")
+    return m.group("pid") if m else ""
+
+
+def prune_pkg(days=None, keep_copies=None, now=None):
+    """清旧构建包：超过 keep_pkg_days 天的删掉，但每个项目至少留最近 keep_copies 个。
+
+    为什么是"天数 + 保底个数"两条：
+      * 只按天数：一天连发 10 次，这 10 个 120MB 的包一个都删不掉；
+      * 只按个数：很久没发的项目，最后一个历史包也会被删掉。
+    两个旋钮都为 0 = 不动构建包。返回删掉的包数。
+    """
+    days = retention_pkg_days() if days is None else days
+    keep = retention_pkg_copies() if keep_copies is None else keep_copies
+    if days <= 0 and keep <= 0:
+        return 0
+
+    d = os.path.join(data_dir(), "pkg")
+    try:
+        names = [n for n in os.listdir(d) if n.endswith(".tar.gz")]
+    except OSError:
+        return 0
+
+    cutoff = (now or time.time()) - days * 86400
+    groups = {}
+    for name in names:
+        pid = pkg_project_of(name)
+        if not pid:
+            continue                      # 手工放进来的包不碰
+        path = os.path.join(d, name)
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        groups.setdefault(pid, []).append((mtime, path))
+
+    removed = 0
+    for _pid, items in groups.items():
+        items.sort(key=lambda x: x[0], reverse=True)   # 新的在前
+        for mtime, path in items[max(0, keep):]:       # 前 keep 个永远保留
+            if days > 0 and mtime >= cutoff:
+                continue
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+def prune_history(days=None, now=None):
+    """history.jsonl 只保留最近 N 天。返回 (保留条数, 删掉条数)。
+
+    解析不出时间的记录（手改过 / 格式不对）一律保留：宁可多留一条，
+    也不要把"查不到时间"的记录静默删掉。
+    """
+    days = retention_days() if days is None else days
+    path = history_path()
+    if days <= 0 or not os.path.isfile(path):
+        return (0, 0)
+
+    cutoff = datetime.datetime.fromtimestamp(
+        (now or time.time()) - days * 86400, BJ_TZ).replace(tzinfo=None)
+    removed = 0
+    with HIST_LOCK:                      # 和 record_history 的追加互斥，别丢新记录
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            return (0, 0)
+
+        kept = []
+        for line in lines:
+            s = line.rstrip("\n")
+            if not s.strip():
+                continue
+            try:
+                rec = json.loads(s)
+            except ValueError:
+                kept.append(s + "\n")    # 坏行原样留着，交给人判断
+                continue
+            stamp = parse_history_time(rec.get("time")) if isinstance(rec, dict) else None
+            if stamp is not None and stamp < cutoff:
+                removed += 1
+                continue
+            kept.append(s + "\n")
+
+        if removed:
+            tmp = path + ".tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.writelines(kept)
+                os.replace(tmp, path)
+            except OSError:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                return (len(lines), 0)
+    return (len(kept), removed)
+
+
+def prune_expired(days=None):
+    """清一次过期记录，返回 {"days","logs","history","history_kept","pkg"}。"""
+    days = retention_days() if days is None else days
+    result = {"days": days, "logs": 0, "history": 0, "history_kept": 0, "pkg": 0}
+    if days > 0:
+        result["logs"] = prune_old_logs(days)
+        kept, removed = prune_history(days)
+        result["history"] = removed
+        result["history_kept"] = kept
+    # 构建包的保留规则独立（按天 + 每项目保底个数），即使日志/历史关掉也照常生效
+    result["pkg"] = prune_pkg()
+    return result
+
+
+def start_retention_worker(interval=RETENTION_INTERVAL):
+    """先同步清一次（这样启动日志顺序正常），再起后台线程每 interval 秒清一次。"""
+    try:
+        got = prune_expired()
+        if got["days"] <= 0 and retention_pkg_days() <= 0 and retention_pkg_copies() <= 0:
+            print("  记录保留：已关闭（retention 全为 0）", flush=True)
+        else:
+            print("  记录保留：日志/历史 %d 天（清日志 %d、历史 %d）、构建包 %d 天且每项目至少 %d 个（清包 %d）"
+                  % (got["days"], got["logs"], got["history"],
+                     retention_pkg_days(), retention_pkg_copies(), got["pkg"]), flush=True)
+    except Exception:
+        traceback.print_exc()
+
+    def loop():
+        while True:
+            time.sleep(max(60, int(interval)))
+            try:
+                got = prune_expired()
+                if got["logs"] or got["history"] or got["pkg"]:
+                    print("[retention] 清理了 %d 个作业日志、%d 条历史记录、%d 个构建包"
+                          % (got["logs"], got["history"], got["pkg"]), flush=True)
+            except Exception:
+                traceback.print_exc()
+
+    thread = threading.Thread(target=loop, name="panel-retention", daemon=True)
+    thread.start()
+    return thread
+
+
+# --------------------------------------------------------------------------
 # HTTP
 # --------------------------------------------------------------------------
 
@@ -2915,6 +3159,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         if os.environ.get("PANEL_DEBUG"):
             sys.stderr.write("[%s] %s\n" % (now_str(), fmt % args))
+
+    def handle(self):
+        """浏览器/终端中途断开是常态（关标签页、curl 超时），不该打一整段 traceback。"""
+        try:
+            super().handle()
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            pass
 
     def _send(self, code, body=b"", ctype="text/plain; charset=utf-8", extra=None):
         if isinstance(body, str):
@@ -2939,11 +3190,33 @@ class Handler(BaseHTTPRequestHandler):
         got = self.headers.get("X-Panel-Token") or (qs.get("token") or [""])[0]
         return got == token
 
+    def handle_one_request(self):
+        # 一个连接上会连续处理多个请求：每个请求都要重置 body 缓存，
+        # 否则第二个请求会读到第一个的 body，自己真正的请求体留在 socket 里
+        # → 下一个请求行被污染（Unsupported method / 501）。
+        self._body_raw = None
+        return super().handle_one_request()
+
+    def _read_body(self):
+        """把请求体读干净并缓存。
+
+        HTTP/1.1 是长连接：只要请求体没被读走，它就会留在 socket 里，
+        被当成"下一个请求的请求行"——表现为 `Unsupported method ('{}GET')`、
+        或者下一个请求莫名 404/乱掉。所以**每个** POST 都要先读完体，
+        哪怕这次路由根本用不到它。
+        """
+        if getattr(self, "_body_raw", None) is None:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                length = 0
+            self._body_raw = self.rfile.read(length) if length > 0 else b""
+        return self._body_raw
+
     def _body_json(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if not length:
+        raw = self._read_body()
+        if not raw:
             return {}
-        raw = self.rfile.read(length)
         try:
             return json.loads(raw.decode("utf-8"))
         except Exception:
@@ -2973,6 +3246,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         path = unquote(u.path)
         qs = parse_qs(u.query)
+        self._read_body()          # 先读干净，否则长连接会被残留的 body 污染
         if not self._auth_ok(qs):
             return self._json({"error": "unauthorized"}, 401)
         try:
@@ -3034,6 +3308,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({
                 "defaults": defaults(),
                 "build": build_settings(),
+                "retention": {
+                    "days": retention_days(),
+                    "keep_pkg_days": retention_pkg_days(),
+                    "keep_pkg_copies": retention_pkg_copies(),
+                },
                 "projects": [self.public_project(p) for p in CFG["projects"]],
                 "actions": {k: v[0] for k, v in ACTIONS.items()},
             })
@@ -3148,6 +3427,44 @@ class Handler(BaseHTTPRequestHandler):
                 CFG["build"] = cur
                 save_config()
             return self._json({"ok": True, "build": build_settings()})
+        # --- 记录保留（日志/历史留几天、构建包留几天+每项目保底几个）---
+        m = re.match(r"^/api/retention$", path)
+        if m:
+            body = self._body_json()
+            limits = {
+                "days": ("日志/历史保留天数", 3650),
+                "keep_pkg_days": ("构建包保留天数", 3650),
+                "keep_pkg_copies": ("每个项目至少保留的构建包个数", 100),
+            }
+            changes = {}
+            for key, (label, upper) in limits.items():
+                if key not in body:
+                    continue
+                try:
+                    value = int(body.get(key))
+                except (TypeError, ValueError):
+                    raise ValueError("%s 必须是整数（0 = 不启用）：%r" % (label, body.get(key)))
+                if value < 0 or value > upper:
+                    raise ValueError("%s 只能是 0~%d：%r" % (label, upper, value))
+                changes[key] = value
+            if not changes:
+                raise ValueError("没有要保存的字段（days / keep_pkg_days / keep_pkg_copies）")
+            with CFG_LOCK:
+                cur = dict(CFG.get("retention") or {})
+                cur.update(changes)
+                CFG["retention"] = cur
+                save_config()
+            return self._json({"ok": True, "retention": {
+                "days": retention_days(),
+                "keep_pkg_days": retention_pkg_days(),
+                "keep_pkg_copies": retention_pkg_copies(),
+            }})
+
+        # --- 立即清理一次过期记录 ---
+        m = re.match(r"^/api/maintenance/prune$", path)
+        if m:
+            return self._json({"ok": True, "pruned": prune_expired()})
+
         # --- 生成新密钥对（本机执行 ssh-keygen，空口令）---
         m = re.match(r"^/api/keys/generate$", path)
         if m:
@@ -3468,6 +3785,7 @@ def main():
     print("  数据：%s" % data_dir())
     print("  ssh 客户端：%s" % ssh_bin())
     print("  server 脚本：%s" % server_scripts_dir())
+    start_retention_worker()
     print("  按 Ctrl+C 退出")
     if args.open:
         try:
