@@ -1,6 +1,9 @@
 @echo off
 rem ============================================================
-rem  Deploy panel - START  (detached, survives closing this window)
+rem  Deploy panel - START, with a console (full output)
+rem
+rem  For a start with NO console window at all, double-click
+rem  start-panel.vbs instead - that is the normal entry point.
 rem
 rem  This is just the entry point. The real logic lives in
 rem  start-panel.ps1, because starting it properly needs things

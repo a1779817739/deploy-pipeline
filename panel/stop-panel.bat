@@ -1,14 +1,17 @@
 @echo off
 rem ============================================================
-rem  Deploy panel - STOP  (frees port 8770)
+rem  Deploy panel - STOP, with a console (frees port 8770)
+rem
+rem  For a stop with NO console window at all, double-click
+rem  stop-panel.vbs instead - that is the normal entry point.
 rem
 rem  Entry point only. stop-panel.ps1 does the work: it finds the
 rem  process listening on the configured port, double-checks that
-rem  it is really "python panel.py", and only then kills it.
+rem  it is really our panel daemon, and only then kills it.
 rem  A foreign program sitting on that port is left alone.
 rem
 rem  Usage:  double-click, or run stop-panel.bat -All
-rem          (-All also kills python panel.py processes on other ports)
+rem          (-All also kills panel processes on other ports)
 rem ============================================================
 setlocal
 cd /d "%~dp0"
