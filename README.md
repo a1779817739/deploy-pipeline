@@ -195,6 +195,14 @@ tail -f /var/log/app-deploy.log
 - **[流程图](docs/diagrams/flow.png)** —— 面板路径 14 个步骤，三条失败路径各拦在哪
 - 说明见 [docs/diagrams/README.md](docs/diagrams/README.md)
 
+## 运行时诊断（后端 + 前端 + LLM 已接）
+
+面板支持对运行中的 JVM 做按需诊断：内存 / GC / CPU / 线程 / 系统指标、线程栈分析、
+对象直方图，以及可选的 LLM 解读。设计稿见
+[docs/runtime-diagnostics.md](docs/runtime-diagnostics.md)；**采集、解析、报告、API、保留、
+「性能诊断」弹窗、五标签报告页、AI 模型设置页和 AI 解读已实现**；heap dump、Actuator 数据源待接。
+LLM 默认需要 Key（侧边栏「AI 模型」页配置，落到 `panel/llm.key`），未配置时不会发送任何证据。
+
 ## 目录结构
 
 ```
@@ -225,11 +233,15 @@ deploy-pipeline/
 │   ├── test-webhook-e2e.py        方案 B 真实 HTTP 测试（17 项）
 │   └── README.md                  三种自建方案详解
 ├── panel/                         多项目 Web 管理面板
-│   ├── panel.py                   单文件服务（仅标准库）：作业调度 + SSE 日志
+│   ├── panel.py                   后端主服务（仅标准库）：作业调度 + SSE 日志
+│   ├── diagnostics.py             运行时诊断的解析 / 聚合 / 规则
+│   ├── llm.py                     诊断证据包 / 脱敏 / 模型调用
 │   ├── projects.example.json      项目配置样例（多项目/多主机）
 │   ├── static/                    页面（无构建步骤，原生 JS）
-│   ├── data/                      本地运行数据（历史 + 产物包，已 gitignore）
-│   ├── test_panel.py              单元/接口测试（102 项）
+│   ├── data/                      本地运行数据（历史 + 产物包 + 诊断报告，已 gitignore）
+│   ├── test_panel.py              单元/接口测试（193 项）
+│   ├── test_diagnostics.py        运行时诊断解析测试（15 项）
+│   ├── test_llm.py                LLM 证据包 / 脱敏 / 输出解析（9 项）
 │   ├── test_simple_e2e.py         真跑发布链路的端到端测试（7 项）
 │   └── README.md                  面板使用说明
 ├── server/
@@ -247,6 +259,7 @@ deploy-pipeline/
     ├── war-deployment.md          部署 war 包到外部 Tomcat（面板 Tomcat 模式）
     ├── diagrams/                  架构图 + 流程图（HTML 源文件 + PNG）
     ├── design.md                  设计说明与取舍（两条路径）
+    ├── runtime-diagnostics.md     运行时诊断设计（内存 / GC / 线程栈，P0+P1 已实现）
     └── runbook.md                 排错手册（两条路径）
 ```
 
@@ -263,8 +276,10 @@ python3 selfhost/test-webhook.py       # webhook 签名/配置 18 项
 python3 selfhost/test-webhook-e2e.py   # webhook 真实 HTTP 17 项
 
 # 面板（注意先 cd 进去：test_panel.py 直接 import 同目录的 panel.py）
-(cd panel && python3 -m unittest test_panel.py)   # 打包/配置/HTTP/历史记录 102 项
-(cd panel && python3 test_simple_e2e.py)          # 端到端真跑发布链路 7 项
+(cd panel && python3 -m unittest test_panel.py)       # 打包/配置/HTTP/历史/诊断接口 193 项
+(cd panel && python3 -m unittest test_diagnostics.py) # 运行时诊断解析/报告 15 项
+(cd panel && python3 -m unittest test_llm.py)         # LLM 证据包/脱敏/解析 9 项
+(cd panel && python3 test_simple_e2e.py)              # 端到端真跑发布链路 7 项
 ```
 
 在 Windows 的 Git Bash 下也能跑（脚本里已设 `MSYS=winsymlinks:native`，否则 `ln -s` 会被模拟成复制；

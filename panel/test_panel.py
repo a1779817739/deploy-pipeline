@@ -2008,3 +2008,350 @@ class TestKeepAlive(HttpBase):
 
 
 
+
+class TestDiagnosticsStore(Base):
+    """运行时诊断：配置默认值、报告落盘、列表、保留。"""
+
+    def make_job(self, jid, started=None, ended=None, state="success"):
+        job = panel.Job(jid, "demo", "diag", "性能诊断")
+        job.started = started if started is not None else time.time() - 16
+        job.ended = ended if ended is not None else job.started + 16
+        job.finish(state, 0)
+        return job
+
+    def make_report(self, job, findings=None):
+        return {
+            "report_version": 1, "job": job.id, "project": "demo", "host": "localhost",
+            "started": panel.bj_str(job.started), "ended": "", "duration": None,
+            "partial": False, "source": {"pid": 123, "jdk_major": 8},
+            "window": {"seconds": 15}, "process": {}, "system": {}, "jvm": {},
+            "series": [], "threads": {}, "memory": {}, "findings": findings or [],
+            "ai": {}, "raw": {}, "error": "",
+        }
+
+    def test_normalize_diag_defaults(self):
+        p = panel.normalize_project({
+            "id": "d", "health_process": "demo.jar", "remote_root": "/opt/d",
+            "deploy_mode": "tomcat", "tomcat_home": "/opt/tc",
+        })
+        self.assertEqual(p["diag_match"], "demo.jar")
+        self.assertEqual(p["diag_log_path"], "/opt/tc/logs/catalina.out")
+        p2 = panel.normalize_project({
+            "id": "e", "stack_packages": ["com.demo", "cn.foo"],
+        })
+        self.assertEqual(p2["stack_packages"], "com.demo,cn.foo")
+        p3 = panel.normalize_project({
+            "id": "f", "artifact": "target/statistics-server-0.0.1.jar",
+        })
+        self.assertEqual(p3["diag_match"], "statistics-server-0.0.1.jar")
+        p4 = panel.normalize_project({"id": "g", "artifact": "target"})
+        self.assertEqual(p4["diag_match"], "")
+
+    def test_validate_opts(self):
+        p = self.project
+        opts = panel.validate_diag_opts(p, {"seconds": 999, "interval_ms": 1, "dumps": 9})
+        self.assertEqual(opts["seconds"], 60)
+        self.assertEqual(opts["interval_ms"], 500)
+        self.assertEqual(opts["dumps"], 3)
+        with self.assertRaises(ValueError):
+            panel.validate_diag_opts(p, {"histo": "nope"})
+        with self.assertRaises(ValueError):
+            panel.validate_diag_opts(p, {"host": "10.0.0.9"})
+
+    def test_save_read_list_raw(self):
+        job = self.make_job("demo-1-1")
+        report = self.make_report(job, findings=[
+            {"rule": "heap-high", "severity": "warning", "title": "堆内存使用率偏高"},
+        ])
+        job.diag_raw_stack = "Full thread dump\n\"main\" ..."
+        panel.save_diag_report(job, self.project, "localhost", report)
+        self.assertTrue(os.path.isfile(panel.diag_report_path(job.id)))
+        got = panel.read_diag_report(job.id)
+        self.assertEqual(got["job"], job.id)
+        meta = panel.read_diag_meta(job.id)
+        self.assertEqual(meta["summary"], "堆内存使用率偏高")
+        self.assertEqual(meta["severity"], "warning")
+        items = panel.list_diag_reports("demo")
+        self.assertIn(job.id, [item["id"] for item in items])
+        self.assertIsNotNone(panel.latest_diag_report("demo"))
+        self.assertIn("Full thread dump", panel.read_diag_raw(job.id, "stack"))
+        self.assertIsNone(panel.read_diag_raw(job.id, "nope"))
+
+    def test_update_diag_meta_after_job_finish(self):
+        job = panel.Job("demo-1-2", "demo", "diag", "性能诊断")
+        job.started = time.time() - 16
+        job.ended = time.time()
+        job.state = "running"
+        report = self.make_report(job)
+        panel.save_diag_report(job, self.project, "localhost", report)
+        job.finish("failed", 1)
+        panel.update_diag_meta(job)
+        meta = panel.read_diag_meta(job.id)
+        self.assertEqual(meta["state"], "failed")
+        self.assertTrue(meta["ended"])
+        got = panel.read_diag_report(job.id)
+        self.assertEqual(got["state"], "failed")
+
+    def test_prune_by_age_and_keep(self):
+        old = self.make_job("demo-1-3", started=time.time() - 9 * 86400)
+        new = self.make_job("demo-1-4", started=time.time() - 60)
+        for job in (old, new):
+            panel.save_diag_report(job, self.project, "localhost", self.make_report(job))
+        self.assertEqual(panel.prune_diag(7), 1)
+        self.assertFalse(os.path.isdir(panel.diag_dir(old.id)))
+        self.assertTrue(os.path.isdir(panel.diag_dir(new.id)))
+
+    def test_runner_with_stream(self):
+        """不让真的走 SSH：喂一段标记流，验证 runner → 解析 → 落盘。"""
+        job = panel.Job("demo-1-9", "demo", "diag", "性能诊断")
+        job.started = time.time() - 3
+        job.diag_opts = {
+            "seconds": 2, "interval_ms": 1000, "dumps": 1, "histo": "quick",
+            "host": "localhost",
+        }
+        lines = [
+            "@@PID 123 pid_file", "@@JAVA 8 /jdk",
+            "@@TICK 1 1000", "@@PS 1024000 2048000 100",
+            "@@STAT VmRSS=1024000 VmSize=2048000 Threads=100",
+            "@@STAT utime=10 stime=5 clk=100", "@@FD 200 4096",
+            "@@JSTAT Timestamp S0C S1C S0U S1U EC EU OC OU PC PU YGC YGCT FGC FGCT GCT",
+            "@@JSTAT 100.0 1024 1024 0 0 5120 1024 20480 10240 2048 1024 10 0.1 1 0.2 0.3",
+            "@@SAMPLE 1", '"main" #1 prio=5 os_prio=0 tid=0x1 nid=0x1 runnable [0x0]',
+            "   java.lang.Thread.State: RUNNABLE",
+            "        at com.demo.Main.main(Main.java:10)", "@@SAMPLE_END",
+            "@@TICK 2 2000", "@@PS 1024000 2048000 100",
+            "@@STAT VmRSS=1024000 VmSize=2048000 Threads=100",
+            "@@STAT utime=20 stime=10 clk=100", "@@FD 200 4096",
+            "@@JSTAT Timestamp S0C S1C S0U S1U EC EU OC OU PC PU YGC YGCT FGC FGCT GCT",
+            "@@JSTAT 101.0 1024 1024 0 0 5120 2048 20480 12288 2048 1024 11 0.12 1 0.2 0.32",
+            "@@FLAGS -XX:MaxHeapSize=2147483648 -XX:+UseParallelGC",
+            "@@HISTO", "   1: 120000 48000000 [B",
+            "@@SYS cores=4 load1=1.0 load5=0.8 load15=0.5 mem_total_mb=8192 "
+            "mem_available_mb=2048 swap_used_mb=0 disk_total_kb=1000 disk_used_kb=600",
+            "@@END",
+        ]
+
+        def fake(job, project, host, script, args, on_line):
+            for line in lines:
+                on_line(line)
+            return 0
+
+        with mock.patch.object(panel, "run_remote_stream", side_effect=fake):
+            panel.runner_diagnose(job, self.project)
+
+        self.assertTrue(os.path.isfile(panel.diag_report_path(job.id)))
+        report = panel.read_diag_report(job.id)
+        self.assertEqual(report["source"]["pid"], 123)
+        self.assertEqual(len(report["series"]), 2)
+        self.assertTrue(report["threads"]["hot_methods"])
+        self.assertIn("main", job.diag_raw_stack)
+        with panel.DIAG_LOCK:
+            self.assertIn(job.id, panel.DIAG)
+            panel.DIAG.pop(job.id, None)
+
+
+class TestLlmSettingsHttp(HttpBase):
+    """AI 模型配置：读写配置、Key 落文件、绝不回传明文。"""
+
+    def test_settings_roundtrip_and_key_file(self):
+        code, raw = self.get("/api/diagnostics/settings")
+        self.assertEqual(code, 200)
+        data = json.loads(raw)
+        self.assertIn("base_url", data)
+        self.assertNotIn("api_key", data)
+
+        with mock.patch.object(panel, "PANEL_DIR", self.tmp), \
+             mock.patch.dict(os.environ, {"PANEL_LLM_API_KEY": ""}):
+            code, body = self.post("/api/diagnostics/settings", {
+                "enabled": True,
+                "base_url": "http://127.0.0.1:9999/v1",
+                "model": "mock-model",
+                "api_key_file": "test.key",
+                "timeout": 15,
+                "max_evidence_kb": 8,
+                "allow_hostnames": False,
+                "api_key": "sk-secret-value",
+            })
+            self.assertEqual(code, 200, body)
+            self.assertTrue(body["has_key"])
+            self.assertNotIn("sk-secret-value", json.dumps(body, ensure_ascii=False))
+            key_path = os.path.join(self.tmp, "test.key")
+            self.assertTrue(os.path.isfile(key_path))
+            self.assertEqual(open(key_path, encoding="utf-8").read().strip(), "sk-secret-value")
+
+            code, raw = self.get("/api/diagnostics/settings")
+            self.assertEqual(code, 200)
+            again = json.loads(raw)
+            self.assertTrue(again["has_key"])
+            self.assertEqual(again["model"], "mock-model")
+            self.assertEqual(again["timeout"], 15)
+            self.assertNotIn("sk-secret-value", raw)
+
+            code, body = self.post("/api/diagnostics/settings", {
+                "clear_key": True,
+                "api_key_file": "test.key",
+            })
+            self.assertEqual(code, 200, body)
+            self.assertFalse(body["has_key"])
+            self.assertFalse(os.path.exists(key_path))
+
+    def test_bad_base_url(self):
+        code, body = self.post("/api/diagnostics/settings", {"base_url": "ftp://x"})
+        self.assertEqual(code, 400, body)
+        self.assertIn("base_url", body.get("error", ""))
+
+
+class TestDiagnosticsHttp(HttpBase):
+    """性能诊断的 HTTP 入口。"""
+
+    def test_empty_list(self):
+        code, raw = self.get("/api/projects/demo/diagnostics")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["items"], [])
+
+    def test_config_exposes_diag_action(self):
+        code, raw = self.get("/api/config")
+        self.assertEqual(code, 200)
+        self.assertIn("diag", json.loads(raw)["actions"])
+
+    def test_unknown_project(self):
+        code, _ = self.get("/api/projects/nope/diagnostics")
+        self.assertEqual(code, 404)
+
+    def test_bad_params_400(self):
+        code, body = self.post("/api/projects/demo/action/diag", {"histo": "nope"})
+        self.assertEqual(code, 400, body)
+        self.assertIn("直方图", body.get("error", ""))
+
+    def test_cooldown_429(self):
+        panel.DIAG_LAST["demo"] = time.time()
+        code, body = self.post("/api/projects/demo/action/diag", {"seconds": 5})
+        self.assertEqual(code, 429, body)
+        self.assertIn("retry_after", body)
+        panel.DIAG_LAST.pop("demo", None)
+
+    def test_start_diag_job_and_report(self):
+        """走完整 HTTP 链路：POST → 作业线程 → 解析 → 报告落盘 → GET。"""
+        panel.DIAG_LAST.pop("demo", None)
+        lines = [
+            "@@PID 123 pid_file", "@@JAVA 8 /jdk",
+            "@@TICK 1 1000", "@@PS 1024000 2048000 100",
+            "@@STAT VmRSS=1024000 VmSize=2048000 Threads=100",
+            "@@STAT utime=10 stime=5 clk=100", "@@FD 200 4096",
+            "@@JSTAT Timestamp S0C S1C S0U S1U EC EU OC OU PC PU YGC YGCT FGC FGCT GCT",
+            "@@JSTAT 100.0 1024 1024 0 0 5120 1024 20480 10240 2048 1024 10 0.1 1 0.2 0.3",
+            "@@SAMPLE 1", '"main" #1 prio=5 os_prio=0 tid=0x1 nid=0x1 runnable [0x0]',
+            "   java.lang.Thread.State: RUNNABLE",
+            "        at com.demo.Main.main(Main.java:10)", "@@SAMPLE_END",
+            "@@FLAGS -XX:MaxHeapSize=2147483648 -XX:+UseParallelGC",
+            "@@HISTO", "   1: 120000 48000000 [B",
+            "@@SYS cores=4 load1=1.0 load5=0.8 load15=0.5 mem_total_mb=8192 "
+            "mem_available_mb=2048 swap_used_mb=0 disk_total_kb=1000 disk_used_kb=600",
+            "@@END",
+        ]
+
+        def fake(job, project, host, script, args, on_line):
+            for line in lines:
+                on_line(line)
+            return 0
+
+        with mock.patch.object(panel, "run_remote_stream", side_effect=fake):
+            code, body = self.post("/api/projects/demo/action/diag", {
+                "seconds": 5, "interval_ms": 1000, "dumps": 1,
+                "histo": "quick", "host": "localhost",
+            })
+            self.assertEqual(code, 200, body)
+            job_id = body["job"]
+            for _ in range(100):
+                code, raw = self.get("/api/jobs/%s" % job_id)
+                self.assertEqual(code, 200)
+                if json.loads(raw)["state"] not in ("queued", "running"):
+                    break
+                time.sleep(0.05)
+
+        code, raw = self.get("/api/diagnostics/%s" % job_id)
+        self.assertEqual(code, 200)
+        report = json.loads(raw)
+        self.assertEqual(report["job"], job_id)
+        self.assertEqual(report["source"]["pid"], 123)
+        self.assertEqual(report["state"], "success")
+        with panel.DIAG_LOCK:
+            panel.DIAG.pop(job_id, None)
+
+    def test_ai_preview_redacts_and_run_caches(self):
+        job = panel.Job("demo-1-6", "demo", "diag", "性能诊断")
+        job.started = time.time() - 16
+        job.ended = time.time()
+        job.finish("success", 0)
+        report = {
+            "report_version": 1, "job": job.id, "project": "demo", "host": "localhost",
+            "started": panel.bj_str(job.started), "ended": "", "duration": None,
+            "partial": False, "source": {"jdk": "8", "gc": "Parallel"},
+            "window": {"seconds": 15}, "process": {}, "system": {},
+            "jvm": {"heap": {"pct": 90.0, "used_mb": 1800, "max_mb": 2048}},
+            "series": [], "threads": {}, "memory": {"top_classes": []},
+            "findings": [{"rule": "heap-high", "severity": "warning", "title": "堆内存使用率偏高",
+                          "detail": "手机号 13812345678 token=abcdef"}],
+            "ai": {"enabled": False}, "raw": {}, "error": "",
+        }
+        panel.save_diag_report(job, self.project, "localhost", report)
+
+        with mock.patch.object(panel, "PANEL_DIR", self.tmp), \
+             mock.patch.dict(os.environ, {"PANEL_LLM_API_KEY": ""}):
+            code, raw = self.get("/api/diagnostics/%s/ai/preview" % job.id)
+            self.assertEqual(code, 200)
+            preview = json.loads(raw)
+            self.assertFalse(preview["enabled"])
+            self.assertIn("evidence", preview)
+            dumped = json.dumps(preview["evidence"], ensure_ascii=False)
+            self.assertNotIn("13812345678", dumped)
+            self.assertNotIn("abcdef", dumped)
+
+            code, body = self.post("/api/diagnostics/%s/ai" % job.id, {"confirm": True})
+            self.assertEqual(code, 400, body)
+
+        cfg = {
+            "enabled": True, "base_url": "http://127.0.0.1:1/v1", "model": "test",
+            "api_key_env": "PANEL_TEST_KEY", "timeout": 5,
+            "max_evidence_kb": 16, "allow_hostnames": False,
+        }
+        fake_ai = {
+            "summary": "堆压力偏高", "hypotheses": [], "next_steps": [],
+            "unknowns": [], "error": "", "model": "test", "usage": {},
+        }
+        with mock.patch.object(panel, "llm_cfg", return_value=cfg), \
+             mock.patch.dict(os.environ, {"PANEL_TEST_KEY": "x"}), \
+             mock.patch.object(panel.llm, "chat_completion", return_value=fake_ai) as called:
+            code, body = self.post("/api/diagnostics/%s/ai" % job.id, {"confirm": True})
+            self.assertEqual(code, 200, body)
+            self.assertEqual(body["ai"]["summary"], "堆压力偏高")
+            self.assertEqual(called.call_count, 1)
+            code, cached = self.post("/api/diagnostics/%s/ai" % job.id, {"confirm": True})
+            self.assertEqual(code, 200, cached)
+            self.assertTrue(cached["cached"])
+            self.assertEqual(called.call_count, 1)
+        saved = panel.read_diag_report(job.id)
+        self.assertEqual(saved["ai"]["summary"], "堆压力偏高")
+
+    def test_report_and_raw(self):
+        job = panel.Job("demo-1-5", "demo", "diag", "性能诊断")
+        job.started = time.time() - 16
+        job.ended = time.time()
+        job.finish("success", 0)
+        report = {
+            "report_version": 1, "job": job.id, "project": "demo", "host": "localhost",
+            "started": panel.bj_str(job.started), "ended": "", "duration": None,
+            "partial": False, "source": {}, "window": {}, "process": {}, "system": {},
+            "jvm": {}, "series": [], "threads": {}, "memory": {}, "findings": [],
+            "ai": {}, "raw": {}, "error": "",
+        }
+        job.diag_raw_stack = "Full thread dump\nmain"
+        panel.save_diag_report(job, self.project, "localhost", report)
+        code, raw = self.get("/api/diagnostics/%s" % job.id)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["job"], job.id)
+        code, text = self.get("/api/diagnostics/%s/raw?kind=stack" % job.id)
+        self.assertEqual(code, 200)
+        self.assertIn("Full thread dump", text)
+        code, _ = self.get("/api/diagnostics/nope-1-1")
+        self.assertEqual(code, 404)

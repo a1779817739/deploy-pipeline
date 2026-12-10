@@ -21,6 +21,7 @@ export const ACTIONS = [
   'rollback',
   'restart',
   'history',
+  'diag',
 ] as const satisfies readonly Action[];
 
 export const ACTION_LABELS: Record<Action, string> = {
@@ -30,6 +31,7 @@ export const ACTION_LABELS: Record<Action, string> = {
   rollback: '回滚',
   restart: '执行脚本',
   history: '服务器备份',
+  diag: '性能诊断',
 };
 
 export const ACTION_OPTIONS = ACTIONS.map((value) => ({

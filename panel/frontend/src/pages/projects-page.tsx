@@ -39,6 +39,7 @@ import {
 import { Input } from '@/components/ui';
 import { usePanel } from '@/components/panel-provider';
 import { useAppUI } from '@/components/app-ui';
+import { DiagnoseDialog } from '@/components/dialogs/diagnose-dialog';
 import { STATUS_FILTERS, STORAGE_KEYS } from '@/lib/constants';
 import { formatRelativeTime } from '@/lib/format';
 import type { HealthState, Project, ProjectHealth, ProjectStatus, StatusFilter, ViewMode } from '@/lib/types';
@@ -148,7 +149,15 @@ async function copyText(value: string) {
   }
 }
 
-function ProjectMenu({ project, busy }: { project: Project; busy: boolean }) {
+function ProjectMenu({
+  project,
+  busy,
+  onDiagnose,
+}: {
+  project: Project;
+  busy: boolean;
+  onDiagnose: (project: Project) => void;
+}) {
   const { runProjectAction, removeProject, refreshHealth } = usePanel();
   const { openProject, openHistory } = useAppUI();
   return (
@@ -179,6 +188,9 @@ function ProjectMenu({ project, busy }: { project: Project; busy: boolean }) {
           }}
         >
           <HeartPulse className="size-4" /> {project.health_enabled === false ? '健康检查已关闭' : '检查健康'}
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={busy} onSelect={() => onDiagnose(project)}>
+          <Activity className="size-4" /> 性能诊断
         </DropdownMenuItem>
         <DropdownMenuItem disabled={busy} onSelect={() => void runProjectAction(project, 'history')}>
           <Server className="size-4" /> 服务器备份
@@ -213,11 +225,13 @@ function ProjectCard({
   index,
   onDragStart,
   onDrop,
+  onDiagnose,
 }: {
   project: Project;
   index: number;
   onDragStart: (event: DragEvent<HTMLElement>, project: Project) => void;
   onDrop: (event: DragEvent<HTMLElement>, project: Project) => void;
+  onDiagnose: (project: Project) => void;
 }) {
   const { statuses, health, jobs, historyCounts, runProjectAction, moveProject } = usePanel();
   const { openProject, openHistory, openRollback } = useAppUI();
@@ -272,7 +286,7 @@ function ProjectCard({
           >
             <GripVertical className="size-4" />
           </button>
-          <ProjectMenu project={project} busy={!!busy} />
+          <ProjectMenu project={project} busy={!!busy} onDiagnose={onDiagnose} />
         </div>
       </div>
 
@@ -345,7 +359,13 @@ function ProjectCard({
   );
 }
 
-function ProjectListRow({ project }: { project: Project }) {
+function ProjectListRow({
+  project,
+  onDiagnose,
+}: {
+  project: Project;
+  onDiagnose: (project: Project) => void;
+}) {
   const { statuses, health, jobs, historyCounts, runProjectAction, moveProject } = usePanel();
   const { openProject, openHistory, openRollback } = useAppUI();
   const status = statuses[project.id];
@@ -378,7 +398,7 @@ function ProjectListRow({ project }: { project: Project }) {
         <Button size="sm" disabled={!!busy} onClick={() => void runProjectAction(project, 'deploy')}>{busy ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}发布</Button>
         <Button variant="ghost" size="sm" disabled={!!busy} onClick={() => openRollback(project)}>回滚</Button>
         <Button variant="ghost" size="icon" className="size-8" onClick={() => openProject(project)} aria-label="编辑项目"><Settings2 className="size-4" /></Button>
-        <ProjectMenu project={project} busy={!!busy} />
+        <ProjectMenu project={project} busy={!!busy} onDiagnose={onDiagnose} />
         <DropdownMenu>
           <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="size-8" aria-label="移动项目"><GripVertical className="size-4" /></Button></DropdownMenuTrigger>
           <DropdownMenuContent align="end">
@@ -409,6 +429,7 @@ export function ProjectsPage() {
   const { openProject } = useAppUI();
   const [searchParams, setSearchParams] = useSearchParams();
   const [query, setQuery] = useState('');
+  const [diagProject, setDiagProject] = useState<Project | null>(null);
   const [view, setView] = useState<ViewMode>(() => {
     const requested = searchParams.get('view');
     if (requested === 'list' || requested === 'grid' || requested === 'masonry') return requested;
@@ -583,16 +604,22 @@ export function ProjectsPage() {
         </div>
       ) : view === 'grid' ? (
         <div className="grid gap-4 md:grid-cols-2 2xl:grid-cols-3">
-          {filtered.map((project, index) => <ProjectCard key={project.id} project={project} index={index} onDragStart={dragStart} onDrop={drop} />)}
+          {filtered.map((project, index) => <ProjectCard key={project.id} project={project} index={index} onDragStart={dragStart} onDrop={drop} onDiagnose={setDiagProject} />)}
         </div>
       ) : (
         <div className="overflow-hidden rounded-xl border border-border bg-card shadow-card">
           <div className="hidden grid-cols-[minmax(180px,1.2fr)_minmax(160px,1fr)_110px_auto] gap-4 border-b border-border bg-muted/40 px-4 py-2.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground md:grid">
             <span>项目</span><span>当前版本</span><span>状态</span><span className="text-right">操作</span>
           </div>
-          {filtered.map((project) => <ProjectListRow key={project.id} project={project} />)}
+          {filtered.map((project) => <ProjectListRow key={project.id} project={project} onDiagnose={setDiagProject} />)}
         </div>
       ))}
+
+      <DiagnoseDialog
+        project={diagProject}
+        open={Boolean(diagProject)}
+        onOpenChange={(open) => { if (!open) setDiagProject(null); }}
+      />
     </div>
   );
 }

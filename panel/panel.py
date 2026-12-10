@@ -38,6 +38,9 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
+import diagnostics
+import llm
+
 PANEL_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(PANEL_DIR, "static")
 ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
@@ -114,6 +117,29 @@ DEFAULT_CONFIG = {
     # 只留最近 N 天。面板启动时清一次，之后每 6 小时清一次；0 = 关掉自动清理。
     # 构建包（data/pkg）另有两个旋钮：按天删 + 每个项目至少留最近几个。
     "retention": {"days": 7, "keep_pkg_days": 7, "keep_pkg_copies": 3},
+    # 运行时诊断：按需采集，不常驻。LLM 默认关闭，开启后也要先预览再发送。
+    "diagnostics": {
+        "enabled": True,
+        "max_seconds": 60,
+        "cooldown_seconds": 10,
+        "live_histo_cooldown_seconds": 1800,
+        "report_keep": 20,
+        "dump_days": 7,
+        "llm": {
+            # 有 Key 才可能发送；没有 Key 时前端只提示，不会发起请求。
+            "enabled": True,
+            "base_url": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+            "api_key_env": "PANEL_LLM_API_KEY",
+            # WMI/pythonw 启动的面板不继承你终端里的临时环境变量；
+            # 也可以把 Key 写成一行放到 panel/llm.key（已被 *.key 忽略）。
+            "api_key_file": "llm.key",
+            "timeout": 120,
+            "max_tokens": 8192,
+            "max_evidence_kb": 16,
+            "allow_hostnames": False,
+        },
+    },
     "projects": [],
 }
 
@@ -172,6 +198,190 @@ def save_config():
 
 def defaults():
     return CFG.get("defaults", {})
+
+
+def diagnostics_cfg():
+    """运行时诊断的全局配置（缺字段回落到 DEFAULT_CONFIG）。"""
+    base = dict(DEFAULT_CONFIG.get("diagnostics") or {})
+    current = CFG.get("diagnostics") or {}
+    for key, value in current.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            merged = dict(base[key])
+            merged.update(value)
+            base[key] = merged
+        else:
+            base[key] = value
+    return base
+
+
+def llm_cfg():
+    """LLM 解读配置；默认关闭，Key 只从环境变量读。"""
+    base = dict(DEFAULT_CONFIG["diagnostics"]["llm"])
+    base.update(diagnostics_cfg().get("llm") or {})
+    return base
+
+
+def llm_key_path(cfg):
+    path = str(cfg.get("api_key_file") or "").strip()
+    if not path:
+        return ""
+    path = os.path.expanduser(path)
+    if not os.path.isabs(path):
+        path = os.path.join(PANEL_DIR, path)
+    return os.path.abspath(path)
+
+
+def llm_api_key(cfg):
+    """按 env → 文件的顺序取 LLM Key；返回 (key, source)。"""
+    env_name = str(cfg.get("api_key_env") or "").strip()
+    if env_name:
+        key = (os.environ.get(env_name) or "").strip()
+        if key:
+            return key, "env:" + env_name
+    path = llm_key_path(cfg)
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                key = (f.readline() or "").strip()
+        except OSError:
+            key = ""
+        if key:
+            return key, path
+    return "", ""
+
+
+def llm_settings_view():
+    cfg = llm_cfg()
+    key, source = llm_api_key(cfg)
+    return {
+        "enabled": bool(as_flag(cfg.get("enabled"), False)),
+        "base_url": str(cfg.get("base_url") or ""),
+        "model": str(cfg.get("model") or ""),
+        "api_key_env": str(cfg.get("api_key_env") or ""),
+        "api_key_file": str(cfg.get("api_key_file") or ""),
+        "timeout": int(cfg.get("timeout") or 120),
+        "max_tokens": int(cfg.get("max_tokens") or 8192),
+        "max_evidence_kb": int(cfg.get("max_evidence_kb") or 16),
+        "allow_hostnames": bool(cfg.get("allow_hostnames")),
+        "has_key": bool(key),
+        "key_source": source,
+        "key_file_path": llm_key_path(cfg),
+    }
+
+
+def save_llm_settings(body):
+    """保存 LLM 配置；可选写入/清除 Key 文件。返回最新视图。"""
+    body = body or {}
+    current = llm_cfg()
+    next_cfg = dict(current)
+
+    if "enabled" in body:
+        next_cfg["enabled"] = as_flag(body.get("enabled"), True)
+    if "allow_hostnames" in body:
+        next_cfg["allow_hostnames"] = as_flag(body.get("allow_hostnames"), False)
+    if "base_url" in body:
+        base_url = str(body.get("base_url") or "").strip().rstrip("/")
+        if not re.match(r"^https?://", base_url, re.I):
+            raise ValueError("base_url 必须以 http:// 或 https:// 开头")
+        next_cfg["base_url"] = base_url
+    if "model" in body:
+        model = str(body.get("model") or "").strip()
+        if not model:
+            raise ValueError("model 不能为空")
+        next_cfg["model"] = model
+    if "api_key_env" in body:
+        next_cfg["api_key_env"] = str(body.get("api_key_env") or "").strip()
+    if "api_key_file" in body:
+        filename = str(body.get("api_key_file") or "").strip()
+        if filename and (filename in (".", "..") or os.path.basename(filename) != filename):
+            raise ValueError("api_key_file 只能是 panel 目录下的文件名")
+        next_cfg["api_key_file"] = filename
+    if "timeout" in body:
+        try:
+            timeout = int(body.get("timeout"))
+        except (TypeError, ValueError):
+            raise ValueError("timeout 必须是整数")
+        if not (5 <= timeout <= 300):
+            raise ValueError("timeout 范围 5~300 秒")
+        next_cfg["timeout"] = timeout
+    if "max_tokens" in body:
+        try:
+            max_tokens = int(body.get("max_tokens"))
+        except (TypeError, ValueError):
+            raise ValueError("max_tokens 必须是整数")
+        if not (256 <= max_tokens <= 8192):
+            raise ValueError("max_tokens 范围 256~8192")
+        next_cfg["max_tokens"] = max_tokens
+    if "max_evidence_kb" in body:
+        try:
+            size = int(body.get("max_evidence_kb"))
+        except (TypeError, ValueError):
+            raise ValueError("max_evidence_kb 必须是整数")
+        if not (4 <= size <= 64):
+            raise ValueError("max_evidence_kb 范围 4~64")
+        next_cfg["max_evidence_kb"] = size
+
+    filename = str(next_cfg.get("api_key_file") or "llm.key")
+    if filename and (filename in (".", "..") or os.path.basename(filename) != filename):
+        raise ValueError("api_key_file 只能是 panel 目录下的文件名")
+    key_path = os.path.join(PANEL_DIR, filename) if filename else ""
+
+    if body.get("clear_key") and key_path:
+        try:
+            os.remove(key_path)
+        except OSError:
+            pass
+
+    api_key = str(body.get("api_key") or "").strip()
+    if api_key:
+        if not filename:
+            filename = "llm.key"
+            key_path = os.path.join(PANEL_DIR, filename)
+            next_cfg["api_key_file"] = filename
+        tmp = key_path + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(key_path) or ".", exist_ok=True)
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(api_key + "\n")
+            os.replace(tmp, key_path)
+            try:
+                os.chmod(key_path, 0o600)
+            except OSError:
+                pass
+        except OSError as exc:
+            raise ValueError("API Key 写入失败：%s" % exc)
+
+    with CFG_LOCK:
+        cfg = CFG.setdefault("diagnostics", {})
+        cfg["llm"] = next_cfg
+        save_config()
+    return llm_settings_view()
+
+
+def diag_report_for(jid):
+    """取最终诊断报告（磁盘优先，内存兜底）；非法 id / 不存在返回 None。"""
+    try:
+        report = read_diag_report(jid)
+    except ValueError:
+        report = None
+    if report:
+        return report
+    with DIAG_LOCK:
+        report = DIAG.get(jid)
+    return report if isinstance(report, dict) else None
+
+
+def diag_ai_context(report):
+    """给证据包补发布上下文（版本 / commit / 时间）。"""
+    project = find_project((report or {}).get("project") or "")
+    if not project:
+        return {}
+    last = project.get("last_deploy") or {}
+    return {
+        "version": last.get("version") or "",
+        "commit": last.get("commit") or "",
+        "time": last.get("time") or "",
+    }
 
 
 def normalize_maven_home(value):
@@ -566,6 +776,13 @@ def normalize_project(p):
     p.setdefault("keep_releases", 0)
     p.setdefault("health_retries", 0)
     p.setdefault("health_interval", 0)
+    # 运行时诊断：PID 来源 / 日志路径 / Actuator 地址 / 业务包前缀
+    p.setdefault("diag_pid_file", "")
+    p.setdefault("diag_match", "")
+    p.setdefault("diag_log_path", "")
+    p.setdefault("diag_http_url", "")
+    p.setdefault("diag_http_token", "")
+    p.setdefault("stack_packages", "")
     p.setdefault("last_deploy", None)
 
     # Tomcat 模式：只填一个「Tomcat 目录」就够，其余路径自动推导。
@@ -624,6 +841,27 @@ def normalize_project(p):
             p["health_port"] = int(p["port"] or 0)
         except (TypeError, ValueError):
             p["health_port"] = 0
+
+    # 运行时诊断：没单独配 PID 匹配时沿用健康检查的进程关键字。
+    p["diag_pid_file"] = str(p.get("diag_pid_file") or "").strip()
+    p["diag_match"] = str(p.get("diag_match") or "").strip() or p["health_process"]
+    if not p["diag_match"]:
+        # 没有健康检查关键字时，用产物文件名兜底（只认具体 .jar/.war，不猜目录/glob）。
+        artifact = str(p.get("artifact") or "").strip().replace("\\", "/")
+        if artifact and not any(ch in artifact for ch in "*?["):
+            base = artifact.rsplit("/", 1)[-1]
+            if re.search(r"\.(jar|war)$", base, re.I):
+                p["diag_match"] = base
+    p["diag_log_path"] = str(p.get("diag_log_path") or "").strip()
+    p["diag_http_url"] = str(p.get("diag_http_url") or "").strip().rstrip("/")
+    p["diag_http_token"] = str(p.get("diag_http_token") or "").strip()
+    packages = p.get("stack_packages")
+    if isinstance(packages, (list, tuple)):
+        packages = ",".join(str(item) for item in packages)
+    p["stack_packages"] = str(packages or "").strip()
+    if not p["diag_log_path"] and p["deploy_mode"] == "tomcat" and p["tomcat_home"]:
+        p["diag_log_path"] = p["tomcat_home"].rstrip("/") + "/logs/catalina.out"
+
     # 不再猜启动命令：以前会拼成 {root}/app/xxx.jar，把 jar 当可执行文件跑必然失败。
     # 现在要么填「启动脚本」（如 program.sh），要么填 exec_start；都没有就只解压不启动。
     return p
@@ -875,6 +1113,8 @@ class Job(object):
         self.cond = threading.Condition()
         self.canceled = False
         self.rollback_target = ""
+        # 运行时诊断选项（seconds / interval_ms / dumps / histo / host）
+        self.diag_opts = {}
         # 落盘日志：内存的 lines 给浏览器实时看，.log 文件给"事后查"
         self.log_path = ""
         self._log_fh = None
@@ -963,7 +1203,7 @@ class Job(object):
 
     # -- 执行外部命令 --------------------------------------------------
     def run(self, argv, cwd=None, env=None, stdin_bytes=None, stdin_file=None,
-            check=True, echo=True):
+            check=True, echo=True, on_line=None):
         if echo:
             self.emit("$ " + " ".join(shlex.quote(str(a)) for a in argv))
         if self.canceled:
@@ -1007,7 +1247,11 @@ class Job(object):
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             if is_ssh_noise(line):
                 continue
-            self.emit(line)
+            # 诊断作业要保留原始输出给解析器，但不希望几 MB 的线程栈灌进作业日志。
+            if on_line is not None:
+                on_line(line)
+            else:
+                self.emit(line)
         try:
             p.stdout.close()
         except Exception:
@@ -1114,6 +1358,9 @@ def list_logs(project=None, limit=100):
     except OSError:
         return []
 
+    with JOBS_LOCK:
+        live_jobs = dict(JOBS)
+
     items = []
     seen = set()
     for name in names:
@@ -1126,10 +1373,17 @@ def list_logs(project=None, limit=100):
             meta = {}
         meta.setdefault("id", jid)
         meta.setdefault("project", job_project_from_id(jid))
+        meta.setdefault("state", "")
         try:
             meta.setdefault("size", os.path.getsize(os.path.join(d, name)))
         except OSError:
             meta.setdefault("size", 0)
+        # 作业刚结束时 /api/jobs 可能先看到 success，而 meta 还没写完；
+        # 内存里的状态是权威的，覆盖一下，避免列表短暂缺 state。
+        live = live_jobs.get(jid)
+        if live is not None:
+            meta["state"] = live.state
+            meta["exit_code"] = live.exit_code
         if project and meta.get("project") != project:
             continue
         items.append(meta)
@@ -1138,8 +1392,7 @@ def list_logs(project=None, limit=100):
             break
 
     # 正在跑、还没关文件的作业也列出来（元信息要等结束才写）
-    with JOBS_LOCK:
-        running = [j for j in JOBS.values() if j.id not in seen and j.state in ("queued", "running")]
+    running = [j for j in live_jobs.values() if j.id not in seen and j.state in ("queued", "running")]
     for j in sorted(running, key=lambda x: x.started, reverse=True):
         if project and j.project_id != project:
             continue
@@ -1184,6 +1437,230 @@ def read_job_log(jid, max_bytes=1024 * 1024):
     return meta
 
 
+# --------------------------------------------------------------------------
+# 运行时诊断：报告落盘（data/diag/<job-id>/）与部分报告（内存）
+# --------------------------------------------------------------------------
+#
+# 和作业日志一样，诊断报告也是"事后还能翻"的东西：
+#   data/diag/<job-id>/meta.json    列表用（项目、主机、状态、摘要）
+#   data/diag/<job-id>/report.json  完整报告
+#   data/diag/<job-id>/stack-0.txt  第一个线程栈（可选，限 2MB）
+#   data/diag/<job-id>/jstat.txt    jstat 原始输出（可选）
+#   data/diag/<job-id>/histo.txt    直方图 Top N（可选）
+#
+# 运行中的报告放在 DIAG 内存里，前端每秒轮询拿 partial；结束后以磁盘为准。
+
+DIAG = {}
+DIAG_LOCK = threading.Lock()
+DIAG_LAST = {}
+DIAG_LIVE_LAST = {}
+DIAG_JID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
+
+
+def diag_root():
+    d = os.path.join(data_dir(), "diag")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def diag_dir(jid):
+    jid = str(jid or "")
+    if not DIAG_JID_RE.match(jid) or jid in (".", "..") or ".." in jid:
+        raise ValueError("非法作业 ID")
+    return os.path.join(diag_root(), jid)
+
+
+def diag_meta_path(jid):
+    return os.path.join(diag_dir(jid), "meta.json")
+
+
+def diag_report_path(jid):
+    return os.path.join(diag_dir(jid), "report.json")
+
+
+def _write_json_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _diag_summary(report):
+    findings = report.get("findings") or []
+    for severity in ("critical", "warning", "info"):
+        for finding in findings:
+            if finding.get("severity") == severity:
+                return finding.get("title") or "", severity
+    if report.get("error"):
+        return report.get("error"), "warning"
+    return "未发现明显异常", ""
+
+
+def save_diag_report(job, project, host, report):
+    """把最终报告和原始样本写进 data/diag/<作业 id>/。"""
+    directory = diag_dir(job.id)
+    os.makedirs(directory, exist_ok=True)
+    summary, severity = _diag_summary(report)
+    report["ended"] = bj_str(job.ended) if job.ended else report.get("ended", "")
+    report["duration"] = round(job.ended - job.started, 1) if job.ended else report.get("duration")
+    report["state"] = job.state
+    _write_json_atomic(diag_report_path(job.id), report)
+    meta = {
+        "id": job.id,
+        "job": job.id,
+        "project": project.get("id", ""),
+        "project_name": project.get("name") or project.get("id", ""),
+        "host": host,
+        "action": "diag",
+        "state": job.state,
+        "started": bj_str(job.started),
+        "ended": report.get("ended", ""),
+        "duration": report.get("duration"),
+        "summary": summary,
+        "severity": severity,
+        "findings": len(report.get("findings") or []),
+        "source": report.get("source") or {},
+        "window": report.get("window") or {},
+        "error": report.get("error") or "",
+    }
+    _write_json_atomic(diag_meta_path(job.id), meta)
+    raw = {
+        "stack-0.txt": getattr(job, "diag_raw_stack", "") or "",
+        "jstat.txt": getattr(job, "diag_raw_jstat", "") or "",
+        "histo.txt": getattr(job, "diag_raw_histo", "") or "",
+    }
+    for name, text in raw.items():
+        if not text:
+            continue
+        limit = 2 * 1024 * 1024 if name == "stack-0.txt" else 1024 * 1024
+        data = text.encode("utf-8", "replace")[:limit]
+        try:
+            with open(os.path.join(directory, name), "wb") as f:
+                f.write(data)
+        except OSError:
+            pass
+    return report
+
+
+def update_diag_meta(job):
+    """作业结束（success / failed / canceled）后补正 meta / report / 内存报告。"""
+    ended = bj_str(job.ended) if job.ended else ""
+    duration = round(job.ended - job.started, 1) if job.ended else None
+    try:
+        meta_path = diag_meta_path(job.id)
+        if os.path.isfile(meta_path):
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            meta["state"] = job.state
+            meta["ended"] = ended or meta.get("ended", "")
+            meta["duration"] = duration if duration is not None else meta.get("duration")
+            _write_json_atomic(meta_path, meta)
+        report_path = diag_report_path(job.id)
+        if os.path.isfile(report_path):
+            with open(report_path, "r", encoding="utf-8") as f:
+                report = json.load(f)
+            report["state"] = job.state
+            report["ended"] = ended or report.get("ended", "")
+            report["duration"] = duration if duration is not None else report.get("duration")
+            _write_json_atomic(report_path, report)
+    except (OSError, ValueError):
+        pass
+    with DIAG_LOCK:
+        live = DIAG.get(job.id)
+        if live is not None:
+            live["state"] = job.state
+            live["ended"] = ended or live.get("ended", "")
+            live["duration"] = duration if duration is not None else live.get("duration")
+
+
+def read_diag_report(jid):
+    path = diag_report_path(jid)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def read_diag_meta(jid):
+    path = diag_meta_path(jid)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def list_diag_reports(project=None, limit=20):
+    root = diag_root()
+    items = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    for name in names:
+        if not DIAG_JID_RE.match(name):
+            continue
+        meta = read_diag_meta(name)
+        if not meta:
+            continue
+        if project and meta.get("project") != project:
+            continue
+        items.append(meta)
+    items.sort(key=lambda item: (item.get("started") or "", item.get("id") or ""), reverse=True)
+    return items[:max(1, int(limit))]
+
+
+def latest_diag_report(project_id, exclude_jid=None, host=None):
+    """给「与上次报告对比」用：拿同项目（同主机）最近一份完成报告。"""
+    for meta in list_diag_reports(project_id, limit=10):
+        if exclude_jid and meta.get("id") == exclude_jid:
+            continue
+        if host and meta.get("host") != host:
+            continue
+        report = read_diag_report(meta.get("id"))
+        if report:
+            return report
+    return None
+
+
+def read_diag_raw(jid, kind):
+    names = {"stack": "stack-0.txt", "jstat": "jstat.txt", "histo": "histo.txt"}
+    name = names.get(kind)
+    if not name:
+        return None
+    path = os.path.join(diag_dir(jid), name)
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as f:
+        data = f.read(1024 * 1024 + 1)
+    return data[:1024 * 1024].decode("utf-8", "replace")
+
+
+def diag_cooldown_remaining(project_id, opts):
+    cfg = diagnostics_cfg()
+    now = time.time()
+    with DIAG_LOCK:
+        wait = int(max(0, float(cfg.get("cooldown_seconds") or 10) -
+                       (now - DIAG_LAST.get(project_id, 0))))
+        if (opts or {}).get("histo") == "live":
+            wait = max(wait, int(max(0, float(cfg.get("live_histo_cooldown_seconds") or 1800) -
+                               (now - DIAG_LIVE_LAST.get(project_id, 0)))))
+    return wait
+
+
+def mark_diag_started(project_id, opts):
+    now = time.time()
+    with DIAG_LOCK:
+        DIAG_LAST[project_id] = now
+        if (opts or {}).get("histo") == "live":
+            DIAG_LIVE_LAST[project_id] = now
+
+
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 JOB_SEQ = [0]
@@ -1205,6 +1682,8 @@ def start_job(project, action, title, runner):
         if len(JOBS) > 60:
             for old in sorted(JOBS.values(), key=lambda j: j.started)[:-60]:
                 JOBS.pop(old.id, None)
+                with DIAG_LOCK:
+                    DIAG.pop(old.id, None)
 
     def _run():
         job.state = "running"
@@ -1222,6 +1701,7 @@ def start_job(project, action, title, runner):
             # 先收尾日志、写元信息，再放锁：这样 /api/logs 立刻能查到这次的记录
             job.close_log()
             write_job_meta(job)
+            update_diag_meta(job)
             prune_logs()
             with JOBS_LOCK:
                 BUSY.discard(pid)
@@ -1585,10 +2065,33 @@ if [ -n "$DRY" ]; then
   exit 0
 fi
 
+# 启动脚本的位置：先看部署根 {root}/<脚本>（脚本常驻服务器，不随包发布），
+# 没有再看 app/<脚本>（脚本随包发布的老用法）。找到的目录同时作为启动/停止命令的工作目录——
+# 常驻 {root} 的脚本里通常写相对路径（JAVA_HOME=../jdk、./logs、-jar xxx.jar），必须以 {root} 为 CWD。
+SVC_DIR=""
+resolve_svc_dir() {
+  SVC_DIR=""
+  [ -n "$SVC_SCRIPT" ] || return 0
+  if [ -f "$ROOT/$SVC_SCRIPT" ]; then
+    SVC_DIR="$ROOT"
+  elif [ -f "$APP/$SVC_SCRIPT" ]; then
+    SVC_DIR="$APP"
+  fi
+  return 0
+}
+resolve_svc_dir
+if [ -n "$SVC_SCRIPT" ] && [ -z "$SVC_DIR" ]; then
+  echo "  ! 启动脚本不存在：$ROOT/$SVC_SCRIPT（app/ 下也没有），启动大概率失败" >&2
+fi
+
 # 停旧服务：必须在备份（mv app）之前执行，否则脚本跟着目录被移走就找不到了。
-if [ -n "$STOP_CMD" ] && [ -d "$APP" ]; then
-  echo "  停止旧服务：$STOP_CMD"
-  ( cd "$APP" && sh -c "$STOP_CMD" ) || echo "  ! 停止命令返回非 0，继续部署" >&2
+if [ -n "$STOP_CMD" ] && { [ -d "$APP" ] || [ -n "$SVC_DIR" ]; }; then
+  if [ -n "$SVC_DIR" ]; then
+    echo "  停止旧服务：$STOP_CMD（工作目录 $SVC_DIR）"
+  else
+    echo "  停止旧服务：$STOP_CMD"
+  fi
+  ( cd "${SVC_DIR:-$APP}" && sh -c "$STOP_CMD" ) || echo "  ! 停止命令返回非 0，继续部署" >&2
 fi
 
 # 备份：把当前版本整目录移进 ROOT/bak/app/<时间戳>/
@@ -1618,17 +2121,18 @@ if ! mv "$SRC" "$APP" 2>/dev/null; then
 fi
 echo "  解压完成：$APP"
 
-# 启动脚本补执行位：用户只填脚本名（如 program.sh），
-# 打包/解压后执行位可能丢失，这里补上，保证 ./program.sh start 能直接跑。
-if [ -n "$SVC_SCRIPT" ] && [ -f "$APP/$SVC_SCRIPT" ]; then
-  chmod +x "$APP/$SVC_SCRIPT" 2>/dev/null || true
-  echo "  已补执行位：$SVC_SCRIPT"
+# 启动脚本补执行位：重新解析一次（新 app 可能带脚本，也可能脚本在 {root}），
+# 保证 ./xxx start 能直接跑。
+resolve_svc_dir
+if [ -n "$SVC_DIR" ]; then
+  chmod +x "$SVC_DIR/$SVC_SCRIPT" 2>/dev/null || true
+  echo "  启动脚本：$SVC_DIR/$SVC_SCRIPT（已补执行位）"
 fi
 
-# 执行启动脚本（在产物目录里，短命令即可）
+# 执行启动脚本（工作目录 = 脚本所在目录，脚本里的相对路径才有意义）
 if [ -n "$START_CMD" ]; then
-  echo "  执行：$START_CMD"
-  if ! ( cd "$APP" && sh -c "$START_CMD" ); then
+  echo "  执行：$START_CMD（工作目录 ${SVC_DIR:-$APP}）"
+  if ! ( cd "${SVC_DIR:-$APP}" && sh -c "$START_CMD" ); then
     echo "  脚本执行失败，还原备份" >&2
     rm -rf "$APP"
     if [ -n "$BAK" ]; then mv "$BAK" "$APP"; echo "  已还原：$APP" >&2; fi
@@ -1699,6 +2203,20 @@ LOG="$ROOT/temp/restart.$(date +%Y%m%d-%H%M%S).log"
 [ -n "$START_CMD" ] || { echo "未配置启动命令" >&2; exit 2; }
 
 [ -n "$WORKDIR" ] || WORKDIR="$ROOT"
+
+# 启动命令形如 ./xxx ... 时，脚本可能常驻部署根而不是 WORKDIR：
+# {root}/xxx 存在、WORKDIR/xxx 不存在 → 用部署根当工作目录（脚本里的相对路径以它为准）。
+SVC_REL="${START_CMD%% *}"
+case "$SVC_REL" in
+  ./*)
+    SVC_NAME="${SVC_REL#./}"
+    if [ ! -f "$WORKDIR/$SVC_NAME" ] && [ -f "$ROOT/$SVC_NAME" ]; then
+      echo "启动脚本在部署根：$ROOT/$SVC_NAME"
+      WORKDIR="$ROOT"
+    fi
+    ;;
+esac
+
 [ -d "$WORKDIR" ] || { echo "启动工作目录不存在：$WORKDIR" >&2; exit 1; }
 
 mkdir -p "$ROOT/temp"
@@ -2537,6 +3055,390 @@ def runner_service(job, project, act):
 
 
 # --------------------------------------------------------------------------
+# 运行时诊断：采集脚本 + 作业
+# --------------------------------------------------------------------------
+#
+# 目标机只负责「跑命令 + 打标记」，解析和结论全部在面板侧完成。
+# 这样服务器不需要 Python / jq，也不会把版本差异带进远端脚本。
+
+REMOTE_DIAG = r"""
+set -uo pipefail
+PIDFILE="$1"; MATCH="$2"; TOMCAT="$3"; ROOT="$4"
+SECONDS_N="$5"; INTERVAL_MS="$6"; DUMPS="$7"; HISTO="$8"; LOG_PATH="$9"
+
+TMPD="$(mktemp -d "${TMPDIR:-/tmp}/panel-diag.XXXXXX" 2>/dev/null || true)"
+JSTAT_PID=""
+cleanup() {
+  [ -n "$JSTAT_PID" ] && kill "$JSTAT_PID" 2>/dev/null || true
+  [ -n "$TMPD" ] && rm -rf "$TMPD" 2>/dev/null || true
+}
+trap 'cleanup; exit 0' TERM INT
+
+TO=""
+if command -v timeout >/dev/null 2>&1; then TO="timeout 10"; fi
+
+# ---- 找 PID（优先级：pid 文件 → Tomcat catalina.base → pgrep） ----
+PIDS=""
+PID_SOURCE=""
+if [ -n "$PIDFILE" ] && [ -f "$PIDFILE" ]; then
+  PIDS="$(cat "$PIDFILE" 2>/dev/null | tr -cd '0-9\n')"
+  PID_SOURCE="pid_file"
+fi
+if [ -z "$PIDS" ] && [ -n "$TOMCAT" ]; then
+  PIDS="$(ps -eo pid=,args= 2>/dev/null | grep -F -- "-Dcatalina.base=$TOMCAT" \
+          | awk '{print $1}')"
+  PID_SOURCE="tomcat"
+fi
+if [ -z "$PIDS" ] && [ -n "$MATCH" ]; then
+  PIDS="$(pgrep -f -- "$MATCH" 2>/dev/null | grep -vx "$$\|$PPID")"
+  PID_SOURCE="match"
+fi
+
+# pgrep -f 会把「命令行里带着匹配串的 bash/ssh 自己」也匹配进来；
+# 只保留 /proc/<pid>/exe 指向 java 的候选，再判断唯一性。
+VALID_PIDS=""
+for candidate in $PIDS; do
+  candidate_exe="$(readlink -f "/proc/$candidate/exe" 2>/dev/null || true)"
+  case "$candidate_exe" in
+    *java*) VALID_PIDS="$VALID_PIDS $candidate" ;;
+  esac
+done
+PIDS="$VALID_PIDS"
+if [ -z "$PIDS" ]; then
+  echo "@@ERROR pid_not_found 找不到匹配的 Java 进程（检查 diag_pid_file / diag_match）"
+  echo "@@END"
+  exit 0
+fi
+PID_COUNT=0
+PID=""
+for candidate in $PIDS; do
+  PID_COUNT=$((PID_COUNT + 1))
+  [ -z "$PID" ] && PID="$candidate"
+done
+if [ "$PID_COUNT" -gt 1 ]; then
+  echo "@@ERROR pid_multiple 匹配到多个 Java 进程（$PID_COUNT 个）：$PIDS"
+  echo "@@END"
+  exit 0
+fi
+PID="$(printf '%s' "$PID" | tr -cd '0-9')"
+if [ -z "$PID" ] || [ ! -d "/proc/$PID" ]; then
+  echo "@@ERROR pid_not_found 找不到可用的 Java 进程（检查 diag_pid_file / diag_match）"
+  echo "@@END"
+  exit 0
+fi
+if grep -qE 'docker|kubepods' "/proc/$PID/cgroup" 2>/dev/null; then
+  echo "@@ERROR container_detected 进程在容器内，需要 docker exec；当前面板不支持"
+  echo "@@END"
+  exit 0
+fi
+EXE="$(readlink -f "/proc/$PID/exe" 2>/dev/null || true)"
+case "$EXE" in
+  *java*) ;;
+  *) echo "@@ERROR pid_not_java 该 PID 不是 java 进程：$PID"; echo "@@END"; exit 0 ;;
+esac
+
+echo "@@PID $PID $PID_SOURCE"
+
+# ---- 找这个进程自己的 JDK（机器上可能同时装了 8 和 21） ----
+JDK_HOME="$(dirname "$(dirname "$EXE")")"
+for _ in 1 2 3; do
+  [ -x "$JDK_HOME/bin/jcmd" ] && break
+  JDK_HOME="$(dirname "$JDK_HOME")"
+done
+JCMD=""
+[ -x "$JDK_HOME/bin/jcmd" ] && JCMD="$JDK_HOME/bin/jcmd"
+[ -z "$JCMD" ] && JCMD="$(command -v jcmd 2>/dev/null || true)"
+JSTAT=""
+[ -x "$JDK_HOME/bin/jstat" ] && JSTAT="$JDK_HOME/bin/jstat"
+[ -z "$JSTAT" ] && JSTAT="$(command -v jstat 2>/dev/null || true)"
+JMAP=""
+[ -x "$JDK_HOME/bin/jmap" ] && JMAP="$JDK_HOME/bin/jmap"
+[ -z "$JMAP" ] && JMAP="$(command -v jmap 2>/dev/null || true)"
+
+JAVA_MAJOR="$(sed -n 's/^JAVA_VERSION="\([0-9][0-9.]*\).*/\1/p' "$JDK_HOME/release" 2>/dev/null | head -n1)"
+case "$JAVA_MAJOR" in
+  1.8*) JAVA_MAJOR=8 ;;
+  1.*)  JAVA_MAJOR="${JAVA_MAJOR#1.}"; JAVA_MAJOR="${JAVA_MAJOR%%.*}" ;;
+  *)    JAVA_MAJOR="${JAVA_MAJOR%%.*}" ;;
+esac
+[ -z "$JAVA_MAJOR" ] && JAVA_MAJOR=0
+
+# 有些 JDK 8 的 rpm 包没有 release 文件；用 jcmd VM.version / java -version 补。
+if [ -n "$JCMD" ]; then
+  JCMD_VERSION="$($TO "$JCMD" "$PID" VM.version 2>&1 || true)"
+  if printf '%s' "$JCMD_VERSION" | grep -qiE 'unable to open|no such|attach|exception|error'; then
+    echo "@@ERROR attach_denied jcmd 无法 attach；请用 root 或与应用同用户，或配置 Actuator"
+    JCMD_VERSION=""
+  fi
+  JVER="$(printf '%s\n' "$JCMD_VERSION" | sed -n 's/^[[:space:]]*JDK \([0-9][0-9.]*\).*/\1/p' | head -n1)"
+  if [ -n "$JVER" ]; then
+    case "$JVER" in
+      1.8*) JAVA_MAJOR=8 ;;
+      1.*)  JAVA_MAJOR="${JVER#1.}"; JAVA_MAJOR="${JAVA_MAJOR%%.*}" ;;
+      *)    JAVA_MAJOR="${JVER%%.*}" ;;
+    esac
+  fi
+fi
+if [ "$JAVA_MAJOR" = "0" ] || [ -z "$JAVA_MAJOR" ]; then
+  JV="$("$JDK_HOME/bin/java" -version 2>&1 | head -n1)"
+  case "$JV" in
+    *'1.8.'*) JAVA_MAJOR=8 ;;
+    *'version "1.'*) JAVA_MAJOR=8 ;;
+    *'version "21.'*) JAVA_MAJOR=21 ;;
+    *'version "17.'*) JAVA_MAJOR=17 ;;
+    *'version "11.'*) JAVA_MAJOR=11 ;;
+  esac
+fi
+[ -z "$JAVA_MAJOR" ] && JAVA_MAJOR=0
+echo "@@JAVA $JAVA_MAJOR $JDK_HOME"
+
+# ---- JRE：没有 jcmd，只能 kill -3 + 应用日志 ----
+if [ -z "$JCMD" ]; then
+  echo "@@ERROR jre_mode 目标机没有 jcmd（JRE），使用 SIGQUIT 兜底"
+  if [ -n "$LOG_PATH" ] && [ -f "$LOG_PATH" ] && [ -r "$LOG_PATH" ]; then
+    kill -3 "$PID" 2>/dev/null || true
+    sleep 2
+    echo "@@SAMPLE 1"
+    tail -c 3000000 "$LOG_PATH" 2>/dev/null | awk '/Full thread dump/{show=1} show{print}'
+    echo "@@SAMPLE_END"
+  else
+    echo "@@ERROR jre_no_log 未配置可读的 diag_log_path，拿不到线程栈"
+  fi
+  echo "@@END"
+  exit 0
+fi
+
+N=$(( SECONDS_N * 1000 / INTERVAL_MS ))
+[ "$N" -lt 1 ] && N=1
+if [ -n "$JSTAT" ]; then
+  STDBUF=""
+  command -v stdbuf >/dev/null 2>&1 && STDBUF="stdbuf -oL"
+  $STDBUF "$JSTAT" -gc -t "$PID" "$INTERVAL_MS" "$N" 2>&1 | sed 's/^/@@JSTAT /' &
+  JSTAT_PID=$!
+else
+  echo "@@ERROR jstat_missing 没有 jstat，堆/GC 指标不可用"
+fi
+
+i=0
+while [ "$i" -lt "$SECONDS_N" ]; do
+  i=$((i+1))
+  NOW="$(date +%s%3N 2>/dev/null || echo "$(date +%s)000")"
+  echo "@@TICK $i $NOW"
+  ps -o rss=,vsz=,nlwp= -p "$PID" 2>/dev/null | awk 'NF>=3 {print "@@PS "$1" "$2" "$3}'
+  if [ -r "/proc/$PID/status" ]; then
+    awk '/^(VmRSS|VmSize|Threads|voluntary_ctxt_switches|nonvoluntary_ctxt_switches):/ {gsub(/ kB/,""); print "@@STAT "$1"="$2}' "/proc/$PID/status" 2>/dev/null
+    UT_ST="$(sed 's/^[^)]*) //' "/proc/$PID/stat" 2>/dev/null | awk '{print $12" "$13}')"
+    if [ -n "$UT_ST" ]; then
+      set -- $UT_ST
+      CLK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
+      echo "@@STAT utime=$1 stime=$2 clk=$CLK"
+    fi
+  fi
+  FD_USED="$(ls "/proc/$PID/fd" 2>/dev/null | wc -l | tr -d ' ')"
+  FD_LIMIT="$(awk '/Max open files/ {print $4}' "/proc/$PID/limits" 2>/dev/null)"
+  echo "@@FD ${FD_USED:-0} ${FD_LIMIT:-0}"
+
+  take=0
+  if [ "$DUMPS" -le 1 ] && [ "$i" -eq 1 ]; then take=1; fi
+  if [ "$DUMPS" -ge 2 ] && { [ "$i" -eq 1 ] || [ "$i" -eq "$SECONDS_N" ]; }; then take=1; fi
+  if [ "$DUMPS" -ge 3 ] && [ "$i" -eq $((SECONDS_N / 2)) ]; then take=1; fi
+  if [ "$take" -eq 1 ]; then
+    echo "@@SAMPLE $i"
+    $TO "$JCMD" "$PID" Thread.print -l 2>&1 || true
+    echo "@@SAMPLE_END"
+  fi
+  sleep "$(awk -v ms="$INTERVAL_MS" 'BEGIN { printf "%.3f", ms / 1000 }')"
+done
+if [ -n "$JSTAT_PID" ]; then wait "$JSTAT_PID" 2>/dev/null || true; fi
+JSTAT_PID=""
+
+echo "@@HEAP"
+$TO "$JCMD" "$PID" GC.heap_info 2>&1 || true
+echo "@@FLAGS"
+$TO "$JCMD" "$PID" VM.flags 2>&1 || true
+echo "@@CMDLINE"
+$TO "$JCMD" "$PID" VM.command_line 2>&1 || true
+
+if [ "$HISTO" = "live" ]; then
+  echo "@@HISTO"
+  $TO "$JCMD" "$PID" GC.class_histogram 2>&1 | head -n 60
+elif [ "$HISTO" = "quick" ]; then
+  if [ -n "$JMAP" ]; then
+    echo "@@HISTO"
+    $TO "$JMAP" -histo "$PID" 2>&1 | head -n 60
+  else
+    echo "@@ERROR histo_missing 没有 jmap，类直方图不可用"
+  fi
+fi
+
+echo "@@TOP"
+ps -L -o tid=,pcpu= -p "$PID" 2>/dev/null | sort -k2 -nr \
+  | head -n 10 | awk 'NF>=2 {print "@@TOPLINE "$1" "$2}'
+
+CORES="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 0)"
+read -r L1 L5 L15 _ < /proc/loadavg 2>/dev/null || { L1=0; L5=0; L15=0; }
+MEM_TOTAL="$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)"
+MEM_AVAIL="$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)"
+SWAP_USED="$(free -m 2>/dev/null | awk '/^Swap:/ {print $3}')"
+DF_LINE="$(df -Pk "$ROOT" 2>/dev/null | tail -n1)"
+D_TOTAL="$(echo "$DF_LINE" | awk '{print $2}')"
+D_USED="$(echo "$DF_LINE" | awk '{print $3}')"
+echo "@@SYS cores=${CORES:-0} load1=${L1:-0} load5=${L5:-0} load15=${L15:-0} mem_total_mb=${MEM_TOTAL:-0} mem_available_mb=${MEM_AVAIL:-0} swap_used_mb=${SWAP_USED:-0} disk_total_kb=${D_TOTAL:-0} disk_used_kb=${D_USED:-0}"
+echo "@@END"
+"""
+
+
+def validate_diag_opts(project, body):
+    """校验前端传来的诊断参数，返回规范化后的 opts。"""
+    cfg = diagnostics_cfg()
+    if not as_flag(cfg.get("enabled"), True):
+        raise ValueError("运行时诊断已关闭（projects.json → diagnostics.enabled）")
+    body = body or {}
+
+    def int_opt(key, default, low, high, label):
+        try:
+            value = int(body.get(key, default))
+        except (TypeError, ValueError):
+            raise ValueError("%s 必须是整数" % label)
+        return max(low, min(high, value))
+
+    max_seconds = int(cfg.get("max_seconds") or 60)
+    seconds = int_opt("seconds", 15, 5, max(5, max_seconds), "采样时长")
+    interval = int_opt("interval_ms", 1000, 500, 5000, "采样间隔")
+    dumps = int_opt("dumps", 2, 1, 3, "线程栈次数")
+    histo = str(body.get("histo") or "quick").strip().lower()
+    if histo not in ("off", "quick", "live"):
+        raise ValueError("直方图模式只能是 off / quick / live")
+    host = str(body.get("host") or "").strip()
+    hosts = hosts_of(project)
+    if host and host not in hosts:
+        raise ValueError("主机不在项目配置里：%s" % host)
+    if not host:
+        host = hosts[0] if hosts else ""
+    if not host:
+        raise ValueError("项目没有配置目标主机")
+    return {
+        "seconds": seconds,
+        "interval_ms": interval,
+        "dumps": dumps,
+        "histo": histo,
+        "host": host,
+    }
+
+
+def run_remote_stream(job, project, host, script, args, on_line):
+    """和 remote_exec 类似，但把输出交给回调，不直接写进作业日志。"""
+    args = [str(a) for a in args]
+    if is_local(project):
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8")
+        try:
+            tmp.write(script)
+            tmp.close()
+            return job.run([bash(), tmp.name] + args, env=local_env(project),
+                           on_line=on_line, echo=False)
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+    cmd = "bash -s -- " + " ".join(shlex.quote(a) for a in args)
+    return job.run(ssh_prefix(project, host) + [cmd],
+                   stdin_bytes=script.encode("utf-8"),
+                   on_line=on_line, echo=False)
+
+
+def runner_diagnose(job, project):
+    opts = getattr(job, "diag_opts", {}) or {}
+    seconds = int(opts.get("seconds") or 15)
+    interval = int(opts.get("interval_ms") or 1000)
+    dumps = int(opts.get("dumps") or 2)
+    histo = str(opts.get("histo") or "quick")
+    hosts = hosts_of(project)
+    host = opts.get("host") or (hosts[0] if hosts else "")
+    if not host:
+        raise JobFailed("项目没有配置目标主机")
+
+    root = project.get("remote_root") or ""
+    pid_file = (project.get("diag_pid_file") or "").replace("{root}", root)
+    match = project.get("diag_match") or project.get("health_process") or ""
+    tomcat = project.get("tomcat_home") if project.get("deploy_mode") == "tomcat" else ""
+    log_path = (project.get("diag_log_path") or "").replace("{root}", root)
+    packages = project.get("stack_packages") or ""
+    if isinstance(packages, str):
+        packages = [item.strip() for item in packages.split(",") if item.strip()]
+
+    meta = {
+        "job": job.id,
+        "project": project.get("id", ""),
+        "host": host,
+        "started": bj_str(job.started),
+        "ended": "",
+        "duration": None,
+        "seconds": seconds,
+        "interval_ms": interval,
+        "histo": histo,
+        "remote_root": root,
+        "stack_packages": packages,
+    }
+    previous = latest_diag_report(project.get("id", ""), exclude_jid=job.id, host=host)
+    builder = diagnostics.ReportBuilder(meta, previous=previous)
+
+    job.emit("==> 性能诊断：%s @ %s" % (project.get("name") or project.get("id"), host))
+    job.emit("    窗口 %ss，间隔 %sms，线程栈 %s 次，直方图 %s" % (seconds, interval, dumps, histo))
+
+    def on_line(line):
+        builder.feed(line)
+        if line.startswith("@@TICK "):
+            parts = line.split()
+            try:
+                index = int(parts[1])
+            except (IndexError, ValueError):
+                index = 0
+            if index == 1 or index % 5 == 0 or index == seconds:
+                job.emit("    采样 %d/%d" % (index, seconds))
+            with DIAG_LOCK:
+                DIAG[job.id] = builder.snapshot()
+        elif line.startswith("@@SAMPLE "):
+            job.emit("    线程栈 %s" % line.split(" ", 1)[-1])
+        elif line.startswith("@@ERROR "):
+            job.emit("    ! " + line.split(" ", 1)[-1])
+
+    run_error = ""
+    try:
+        run_remote_stream(
+            job, project, host, REMOTE_DIAG,
+            [pid_file, match, tomcat, root, seconds, interval, dumps, histo, log_path],
+            on_line,
+        )
+    except Exception as exc:
+        run_error = str(exc)
+        builder.error = run_error
+        job.emit("✗ 采集失败：%s" % run_error)
+
+    ended = time.time()
+    report = builder.finish()
+    report["ended"] = bj_str(ended)
+    report["duration"] = round(max(0.0, ended - job.started), 1)
+    job.diag_raw_stack = builder.raw_stack
+    job.diag_raw_jstat = builder.raw_jstat
+    job.diag_raw_histo = builder.raw_histo
+    save_diag_report(job, project, host, report)
+    with DIAG_LOCK:
+        DIAG[job.id] = report
+
+    fatal_codes = ("pid_not_found", "pid_multiple", "container_detected", "pid_not_java")
+    fatal = any(item.get("code") in fatal_codes for item in report.get("errors") or [])
+    if run_error:
+        raise JobFailed(run_error)
+    if fatal:
+        raise JobFailed(report.get("error") or "诊断失败")
+    summary, severity = _diag_summary(report)
+    job.emit("✓ 诊断完成：%s" % summary)
+    if severity in ("critical", "warning"):
+        job.emit("    级别：%s，详见报告" % severity)
+
+
+# --------------------------------------------------------------------------
 # 健康检查
 # --------------------------------------------------------------------------
 #
@@ -3139,6 +4041,53 @@ def prune_history(days=None, now=None):
     return (len(kept), removed)
 
 
+def prune_diag(days=None):
+    """清理诊断报告：按天 + 每项目保底 report_keep 份。返回删除数量。"""
+    days = retention_days() if days is None else days
+    if days <= 0:
+        return 0
+    keep = max(1, int(diagnostics_cfg().get("report_keep") or 20))
+    root = diag_root()
+    cutoff = time.time() - days * 86400
+    groups = {}
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    for name in names:
+        if not DIAG_JID_RE.match(name):
+            continue
+        path = os.path.join(root, name)
+        if not os.path.isdir(path):
+            continue
+        meta = read_diag_meta(name)
+        if not meta:
+            continue
+        stamp = 0.0
+        started = meta.get("started") or ""
+        if started:
+            try:
+                stamp = datetime.datetime.strptime(
+                    started, "%Y-%m-%d %H:%M:%S").replace(tzinfo=BJ_TZ).timestamp()
+            except ValueError:
+                stamp = 0.0
+        if not stamp:
+            try:
+                stamp = os.path.getmtime(path)
+            except OSError:
+                stamp = 0.0
+        groups.setdefault(meta.get("project") or "", []).append((stamp, path))
+    removed = 0
+    for entries in groups.values():
+        entries.sort(key=lambda item: item[0], reverse=True)
+        for index, (stamp, path) in enumerate(entries):
+            if index < keep and stamp >= cutoff:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+    return removed
+
+
 def prune_expired(days=None):
     """清一次过期记录，返回 {"days","logs","history","history_kept","pkg"}。"""
     days = retention_days() if days is None else days
@@ -3148,6 +4097,10 @@ def prune_expired(days=None):
         kept, removed = prune_history(days)
         result["history"] = removed
         result["history_kept"] = kept
+        try:
+            prune_diag(days)
+        except Exception:
+            traceback.print_exc()
     # 构建包的保留规则独立（按天 + 每项目保底个数），即使日志/历史关掉也照常生效
     result["pkg"] = prune_pkg()
     return result
@@ -3193,6 +4146,7 @@ ACTIONS = {
     "rollback":  ("回滚", lambda j, p: runner_rollback(j, p, getattr(j, "rollback_target", ""))),
     "restart":   ("执行脚本", lambda j, p: runner_service(j, p, "restart")),
     "history":   ("历史", lambda j, p: runner_history(j, p)),
+    "diag":      ("性能诊断", lambda j, p: runner_diagnose(j, p)),
 }
 
 
@@ -3416,6 +4370,89 @@ class Handler(BaseHTTPRequestHandler):
                 })
             return self._json(data)
 
+        if path == "/api/diagnostics/settings":
+            return self._json(llm_settings_view())
+
+        # 运行时诊断：AI 证据预览（只读，不调模型）
+        m = re.match(r"^/api/diagnostics/([^/]+)/ai/preview$", path)
+        if m:
+            jid = m.group(1)
+            report = diag_report_for(jid)
+            if not report:
+                return self._json({"error": "诊断报告不存在或已清理"}, 404)
+            if report.get("partial"):
+                return self._json({"error": "诊断还在运行，完成后才能做 AI 解读"}, 409)
+            cfg = llm_cfg()
+            evidence = llm.build_evidence(
+                report,
+                deploy=diag_ai_context(report),
+                allow_hostnames=bool(cfg.get("allow_hostnames")),
+                max_kb=int(cfg.get("max_evidence_kb") or 16),
+            )
+            key_env = str(cfg.get("api_key_env") or "").strip()
+            key, _key_source = llm_api_key(cfg)
+            key_ok = bool(key) or not key_env
+            reason = ""
+            if not as_flag(cfg.get("enabled"), False):
+                reason = "LLM 未启用：projects.json → diagnostics.llm.enabled"
+            elif not key_ok:
+                reason = "未设置环境变量 %s，也没有 %s" % (
+                    key_env or "API Key", cfg.get("api_key_file") or "api_key_file")
+            return self._json({
+                "enabled": bool(as_flag(cfg.get("enabled"), False)) and key_ok,
+                "model": cfg.get("model") or "",
+                "bytes": len(json.dumps(evidence, ensure_ascii=False).encode("utf-8")),
+                "evidence": evidence,
+                "reason": reason,
+                "cached": report.get("ai") or None,
+            })
+
+        # 运行时诊断：partial 在内存里，完成后以 data/diag/<jid>/report.json 为准
+        m = re.match(r"^/api/diagnostics/([^/]+)/raw$", path)
+        if m:
+            jid = m.group(1)
+            kind = ((qs.get("kind") or ["stack"])[0] or "stack").strip().lower()
+            try:
+                text = read_diag_raw(jid, kind)
+            except ValueError:
+                text = None
+            if text is None:
+                return self._json({"error": "原始数据不存在"}, 404)
+            return self._send(200, text, "text/plain; charset=utf-8")
+
+        m = re.match(r"^/api/diagnostics/([^/]+)$", path)
+        if m:
+            jid = m.group(1)
+            with DIAG_LOCK:
+                live = DIAG.get(jid)
+            if live is not None:
+                return self._json(live)
+            try:
+                report = read_diag_report(jid)
+            except ValueError:
+                report = None
+            if report is None:
+                job = JOBS.get(jid)
+                if job and job.state in ("queued", "running"):
+                    return self._json({
+                        "job": jid, "partial": True, "state": job.state,
+                        "series": [], "findings": [],
+                    })
+                return self._json({"error": "诊断报告不存在或已清理"}, 404)
+            return self._json(report)
+
+        m = re.match(r"^/api/projects/([^/]+)/diagnostics$", path)
+        if m:
+            p = find_project(m.group(1))
+            if not p:
+                return self._json({"error": "项目不存在"}, 404)
+            try:
+                limit = int((qs.get("limit") or ["20"])[0])
+            except ValueError:
+                limit = 20
+            limit = max(1, min(limit, 100))
+            return self._json({"items": list_diag_reports(p["id"], limit)})
+
         m = re.match(r"^/api/projects/([^/]+)/status$", path)
         if m:
             p = find_project(m.group(1))
@@ -3460,6 +4497,61 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- POST 路由 --------------------------------------------------
     def route_post(self, path, qs):
+        if path == "/api/diagnostics/settings":
+            body = self._body_json()
+            try:
+                view = save_llm_settings(body)
+            except OSError as exc:
+                return self._json({"error": "保存失败：%s" % exc}, 500)
+            return self._json(view)
+
+        # 运行时诊断：AI 解读（必须显式 confirm）
+        m = re.match(r"^/api/diagnostics/([^/]+)/ai$", path)
+        if m:
+            jid = m.group(1)
+            body = self._body_json()
+            if not body.get("confirm"):
+                return self._json({"error": "需要确认后才发送证据给模型"}, 400)
+            report = diag_report_for(jid)
+            if not report:
+                return self._json({"error": "诊断报告不存在或已清理"}, 404)
+            if report.get("partial"):
+                return self._json({"error": "诊断还在运行，完成后才能做 AI 解读"}, 409)
+            cfg = llm_cfg()
+            if not as_flag(cfg.get("enabled"), False):
+                return self._json({"error": "LLM 未启用：projects.json → diagnostics.llm.enabled"}, 400)
+            key_env = str(cfg.get("api_key_env") or "").strip()
+            api_key, _key_source = llm_api_key(cfg)
+            if key_env and not api_key:
+                return self._json({
+                    "error": "未设置环境变量 %s，也没有 %s" % (
+                        key_env, cfg.get("api_key_file") or "api_key_file"),
+                }, 400)
+            cached = report.get("ai") or {}
+            if cached.get("summary") and not body.get("force"):
+                return self._json({"ai": cached, "cached": True})
+            evidence = llm.build_evidence(
+                report,
+                deploy=diag_ai_context(report),
+                allow_hostnames=bool(cfg.get("allow_hostnames")),
+                max_kb=int(cfg.get("max_evidence_kb") or 16),
+            )
+            try:
+                result = llm.chat_completion(cfg, api_key, evidence)
+            except llm.LlmError as exc:
+                return self._json({"error": str(exc)}, 502)
+            result["enabled"] = True
+            result["generated_at"] = bj_str(time.time())
+            result["prompt_version"] = llm.PROMPT_VERSION
+            report["ai"] = result
+            try:
+                _write_json_atomic(diag_report_path(jid), report)
+            except OSError as exc:
+                return self._json({"error": "AI 结果写入失败：%s" % exc}, 500)
+            with DIAG_LOCK:
+                DIAG[jid] = report
+            return self._json({"ai": result, "cached": False})
+
         # --- 全局构建设置 ---
         m = re.match(r"^/api/build$", path)
         if m:
@@ -3637,6 +4729,19 @@ class Handler(BaseHTTPRequestHandler):
             if act not in ACTIONS:
                 return self._json({"error": "未知操作：%s" % act}, 400)
             body = self._body_json()
+            if act == "diag":
+                opts = validate_diag_opts(p, body)
+                wait = diag_cooldown_remaining(p["id"], opts)
+                if wait > 0:
+                    return self._json({
+                        "error": "诊断太频繁，请 %d 秒后再试" % wait,
+                        "retry_after": wait,
+                    }, 429)
+                label, runner = ACTIONS[act]
+                job = start_job(p, act, "%s · %s" % (p["name"] or p["id"], label),
+                                self._make_runner(runner, opts, p))
+                mark_diag_started(p["id"], opts)
+                return self._json({"job": job.id, "state": job.state})
             label, runner = ACTIONS[act]
             job = start_job(p, act, "%s · %s" % (p["name"] or p["id"], label),
                             self._make_runner(runner, body, p))
@@ -3653,9 +4758,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _make_runner(self, runner, body, project):
         target = (body or {}).get("target") or ""
+        options = {key: value for key, value in (body or {}).items() if key != "target"}
 
         def wrapped(job):
             job.rollback_target = target
+            job.diag_opts = options
             return runner(job, project)
         return wrapped
 

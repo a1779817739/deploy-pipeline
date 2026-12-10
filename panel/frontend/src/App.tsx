@@ -10,6 +10,7 @@ import { LogDrawer } from '@/components/log-drawer';
 import { ProjectsPage } from '@/pages/projects-page';
 import { ActivityPage } from '@/pages/activity-page';
 import BuildSettingsPage from '@/pages/build-settings-page';
+import AiSettingsPage from '@/pages/ai-settings-page';
 import KeysPage from '@/pages/keys-page';
 
 export default function App() {
@@ -26,6 +27,7 @@ export default function App() {
                   <Route path="/projects" element={<ProjectsPage />} />
                   <Route path="/activity" element={<ActivityPage />} />
                   <Route path="/settings/build" element={<BuildSettingsPage />} />
+                  <Route path="/settings/ai" element={<AiSettingsPage />} />
                   <Route path="/settings/keys" element={<KeysPage />} />
                   <Route path="*" element={<Navigate to="/projects" replace />} />
                 </Route>

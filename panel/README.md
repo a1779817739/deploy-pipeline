@@ -117,7 +117,7 @@ rm -rf temp/unpack.*，删掉临时包
 
 | 选择 | 原因 |
 | --- | --- |
-| Python 标准库，零依赖 | 不用 `pip install`，拷过去 `python panel.py` 就能跑 |
+| Python 标准库，零依赖 | 不用 `pip install`；把 `panel.py` 和 `diagnostics.py` 一起拷过去，`python panel.py` 就能跑 |
 | 构建在面板所在的机器 | 服务器不需要源码、编译器、git |
 | 服务器只做备份/解压/执行脚本 | 不需要 root、不需要初始化、不需要动系统配置 |
 | 版本 = `北京时间戳-标识` | 就算没有 git，也能回答"线上是哪一份产物" |
@@ -147,23 +147,23 @@ Windows 上如果有 Git Bash，`local` 模式的脚本也能跑；`ssh` 模式�
 | --- | --- | --- |
 | 项目 ID | `order-service` | 小写字母开头；用作部署目录名 |
 | 本地代码目录 | `D:\work\order-service` | 构建命令在这里执行 |
-| 构建命令 | `mvn -B -DskipTests package` | 留空 = 产物已存在，跳过构建；用启动脚本时需把 jar 和 `program.sh` 一起放进产物目录 |
-| 构建产物路径 | `dist` | 目录：里面同时放 jar 和启动脚本；也可写具体文件或 `target/*.jar` |
-| 启动方式 | 启动脚本 `program.sh`（推荐） | 部署前 `stop`、解压后 `start`；也可在高级选项填启动命令 `exec_start` |
+| 构建命令 | `mvn -B -DskipTests package` | 留空 = 产物已存在，跳过构建 |
+| 构建产物路径 | `dist` | 目录：整个目录进 `app/`；也可写具体文件或 `target/*.jar` |
+| 启动方式 | 启动脚本 `program.sh`（推荐） | 脚本可放部署根（推荐）或随包进 `app/`；部署前 `stop`、解压后 `start`；也可在高级选项填启动命令 `exec_start` |
 | 目标服务器 | `10.0.2.11` | 多个用逗号分隔 |
 | 远端部署目录 | `/opt/apps/order-service` | 留空用 `remote_base/项目ID` |
 
-> 用启动脚本时，`program.sh` 必须和 jar 一起放进 `artifact` 目录（例如 `dist/`）；
-> 如果 `artifact` 只指向 `target/*.jar`，脚本不会自动进包，请改用「启动命令」`exec_start`。
+> **启动脚本放哪都行，面板按这个顺序找**（`{root}` = 远端部署目录）：
 >
-> **本项目约定：启动脚本只放服务器部署根目录**（如 `/root/soft/xxljob/program.sh`），不打进产物包。
-> 这类项目一律用「启动命令」（`service_script` 留空），例如：
+> 1. `{root}/<脚本名>` —— 推荐，脚本常驻服务器、不随包发布；
+> 2. `{root}/app/<脚本名>` —— 兼容随包发布的用法。
 >
-> ```
-> cd {root} && ./program.sh stop && sleep 8 \
->   && if ls {root}/app/*.jar >/dev/null 2>&1; then cp -f {root}/app/*.jar {root}/; fi \
->   && ./program.sh start
-> ```
+> 找到哪个目录，就在哪个目录里执行 `./<脚本> stop` / `./<脚本> start`
+> （日志里会打印 `停止旧服务：…（工作目录 …）`）。所以脚本里的相对路径
+> （`JAVA_HOME=../jdk`、`./logs`、`-jar xxx.jar`）以落在的那个目录为准——
+> 放 `{root}` 就写成相对 `{root}` 的路径。
+>
+> 老写法「启动命令 `exec_start`」仍然有效，需要拼 `cd {root} && …` 的那种项目可以继续用。
 
 ### 3) 点「发布」
 
@@ -434,6 +434,75 @@ panel/data/logs/
 - **落盘失败不影响发布**：磁盘满/权限不对时面板只在日志里少一份文件，发布流程照常跑。
 - 作业 id 就是历史记录里的「作业 ID」，形如 `<项目>-<epoch 秒>-<序号>`，可以对上号。
 
+### 运行时诊断（P0 后端 + P1 前端）
+
+对**正在运行**的 JVM 做一次按需采样（默认 15 秒），产出内存 / GC / CPU / 线程 / 系统指标、
+线程栈分析和对象直方图。设计稿见
+[../docs/runtime-diagnostics.md](../docs/runtime-diagnostics.md)。
+
+**当前状态：P0 后端 + P1 前端 + AI 解读已完成**（采集脚本、解析、报告、接口、保留、
+「性能诊断」弹窗、五标签报告页和 AI 解读）；heap dump、Actuator 数据源还没接。
+下面的接口也可以直接用 curl 调。
+
+```bash
+# 启动一次诊断（宿主项目中需要配好 diag_pid_file / diag_match）
+curl -s -X POST http://127.0.0.1:8770/api/projects/order-service/action/diag \
+  -H 'Content-Type: application/json' \
+  -d '{"seconds":15,"interval_ms":1000,"dumps":2,"histo":"quick"}'
+# → {"job":"order-service-...-3","state":"running"}
+
+# 运行中返回 partial=true；结束后返回完整报告
+curl -s http://127.0.0.1:8770/api/diagnostics/order-service-...-3
+
+# 最近诊断列表 / 原始线程栈
+curl -s 'http://127.0.0.1:8770/api/projects/order-service/diagnostics?limit=10'
+curl -s 'http://127.0.0.1:8770/api/diagnostics/order-service-...-3/raw?kind=stack'
+```
+
+**AI 解读（可选）**：
+
+1. 侧边栏 **AI 模型** 页配置 `base_url` / `model`，粘贴 API Key 后保存。
+   Key 只写入 `panel/llm.key`（一行，`*.key` 已 gitignore），不会回传给页面；
+   也可以直接把 Key 放进 `panel/llm.key`。
+   Base URL 通常要带 `/v1`（New API / OpenAI 兼容网关），例如
+   `http://your-gateway:3008/v1`；只填主机地址会返回 HTML 首页。
+   推理模型（如 `deepseek-flash`）需要把「最大输出 tokens」调大（默认 8192；
+面板在 4096 等较小预算下如果只拿到 `reasoning_content`，会自动再用 8192 重试一次）。
+2. 保存后立即生效；面板通过 WMI/pythonw 后台启动时**不会继承你终端里的临时环境变量**，
+   所以推荐用页面/文件，而不是 `$env:PANEL_LLM_API_KEY`。
+3. 报告页点 **AI 解读** → 先看「将发送的证据」预览 → 确认后才调用模型。
+   证据包不含 heap dump、原始日志、源码或命令行参数；密码/手机号/身份证/银行卡/邮箱/Token
+   会在发送前脱敏。
+
+报告落盘：
+
+```text
+panel/data/diag/<作业 id>/
+├── meta.json      项目 / 主机 / 状态 / 摘要
+├── report.json    完整报告
+├── stack-0.txt    第一个线程栈（可选，限 2MB）
+├── jstat.txt      jstat 原始输出（可选）
+└── histo.txt      类直方图（可选）
+```
+
+项目配置新增字段：
+
+| 字段 | 用途 | 默认 |
+| --- | --- | --- |
+| `diag_pid_file` | 最可靠的 PID 来源，支持 `{root}` | 空 |
+| `diag_match` | `pgrep -f` 关键字 | 继承 `health_process`；没有则用 `artifact` 文件名 |
+| `diag_log_path` | JRE 的 SIGQUIT / GC 日志路径 | Tomcat 自动 `logs/catalina.out` |
+| `diag_http_url` / `diag_http_token` | 预留的 Actuator 数据源 | 空 |
+| `stack_packages` | 业务帧高亮包前缀，逗号分隔 | 空 |
+
+边界（第一版）：
+
+- 目标机按 **Linux** 设计；容器内进程、Windows 目标机暂不支持。
+- 目标机只有 JRE 时，只能拿进程指标 + 一次 `kill -3` 栈 + GC 日志；没有堆/GC 细节。
+- `histo: "live"` 会触发一次 Full GC，默认关闭，同项目 30 分钟冷却；`heap dump` 还没做。
+- 诊断与发布共用项目锁：诊断期间不能发布，发布期间不能诊断。
+- 报告每项目保留最近 20 份 + 7 天（`diagnostics.report_keep` / `retention.days`）。
+
 ### 记录保留（自动清理日志、历史与构建包）
 
 日志、发布历史和构建包只对"最近出过什么事"有用，留太久纯占地方（一次 war 构建就是 120MB），
@@ -565,7 +634,9 @@ pnpm build        # 构建到 ../static/，后端可直接 serve
 
 ```bash
 cd deploy-pipeline/panel
-python -m unittest test_panel.py      # 177 项：打包/摘要/版本号时区/作业日志/记录保留(日志+历史+构建包)/Tomcat/配置/HTTP/密钥库/公钥/路径穿越/历史记录/健康检查(含总开关)
+python -m unittest test_panel.py        # 193 项：打包/摘要/版本号时区/作业日志/记录保留/Tomcat/配置/HTTP/密钥库/健康检查/诊断接口
+python -m unittest test_diagnostics.py  # 15 项：jstat/heap_info/线程栈/直方图/报告/规则
+python -m unittest test_llm.py          # 9 项：证据包/脱敏/模型输出解析/自动重试
 python test_simple_e2e.py             # 7 项：真跑发布/备份/失败还原/演练/保留策略/回滚/不越界
 ```
 

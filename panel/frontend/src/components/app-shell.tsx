@@ -11,6 +11,7 @@ import {
   Moon,
   RefreshCw,
   Search,
+  Sparkles,
   Sun,
 } from 'lucide-react';
 import { Button } from '@/components/ui';
@@ -24,6 +25,7 @@ const navigation = [
   { to: '/projects', label: '项目概览', icon: Boxes },
   { to: '/activity', label: '最近活动', icon: Activity },
   { to: '/settings/build', label: '构建环境', icon: Hammer },
+  { to: '/settings/ai', label: 'AI 模型', icon: Sparkles },
   { to: '/settings/keys', label: 'SSH 密钥库', icon: KeyRound },
 ];
 

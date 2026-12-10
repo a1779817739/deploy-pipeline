@@ -146,11 +146,18 @@ chmod 600 /root/.ssh/authorized_keys
 
 #### 启动脚本怎么写
 
-在代码仓库根目录放一个 `program.sh`，并让构建产物目录（示例是 `dist/`）里同时包含 jar 和这个脚本。
-面板的 `artifact` 是目录时会**整个目录**放进 `app/`，启动脚本才能在部署目录里执行：
+两种放法，面板都会用（**推荐第 1 种**）：
+
+1. **放部署根**：把 `program.sh` 放到服务器 `{root}`（例如 `/opt/apps/order-service/program.sh`），
+   面板会以 `{root}` 为工作目录执行 `./program.sh start|stop`，脚本不随包发布、改脚本不用重新打包；
+2. **随包发布**：让构建产物目录（示例是 `dist/`）里同时包含 jar 和脚本，
+   面板解压后以 `{root}/app` 为工作目录执行。
+
+查找顺序是 `{root}/<脚本>` 优先，找不到再回退 `{root}/app/<脚本>`，日志里会打印实际工作目录。
+脚本里的相对路径（`JAVA_HOME=../jdk`、`./logs`、`-jar xxx.jar`）以它所在的目录为准。
 
 ```bash
-# 构建命令示例：构建后把 jar 和脚本放进 dist/
+# 随包发布的构建命令示例：构建后把 jar 和脚本放进 dist/
 mvn -B -DskipTests package && mkdir -p dist && cp target/*.jar dist/ && cp program.sh dist/
 ```
 

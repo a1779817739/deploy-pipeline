@@ -136,6 +136,7 @@ const emptyConfig: PanelConfig = {
     rollback: '回滚',
     restart: '执行脚本',
     history: '服务器备份',
+    diag: '性能诊断',
   },
 };
 

@@ -12,7 +12,8 @@ export type ProjectAction =
   | 'package'
   | 'rollback'
   | 'restart'
-  | 'history';
+  | 'history'
+  | 'diag';
 
 /** Backward-friendly short name used by UI code. */
 export type Action = ProjectAction;
@@ -26,7 +27,7 @@ export type FinalJobState = 'success' | 'failed' | 'canceled';
 export type ProjectState = 'deployed' | 'missing' | 'unknown';
 export type StatusFilter = 'all' | 'running' | 'deployed' | 'missing' | 'error';
 export type ViewMode = 'masonry' | 'grid' | 'list';
-export type PanelSection = 'projects' | 'history' | 'build' | 'keys';
+export type PanelSection = 'projects' | 'history' | 'build' | 'ai' | 'keys';
 
 export type Transport = 'ssh' | 'local';
 export type DeployMode = 'service' | 'tomcat';
@@ -396,4 +397,339 @@ export interface JobStreamHandlers {
 
 export interface ApiErrorBody {
   error?: string;
+}
+
+/* ------------------------------------------------------------------ */
+/* 运行时诊断（panel/diagnostics.py）                                   */
+/* ------------------------------------------------------------------ */
+
+export type DiagnosticsHistoMode = 'off' | 'quick' | 'live';
+export type FindingSeverity = 'info' | 'warning' | 'critical';
+
+export interface DiagnoseRequest {
+  seconds?: number;
+  interval_ms?: number;
+  dumps?: number;
+  histo?: DiagnosticsHistoMode;
+  host?: string;
+}
+
+export interface DiagnosticsSource {
+  primary?: string;
+  pid?: number | null;
+  pid_source?: string;
+  jdk?: string;
+  jdk_major?: number | null;
+  jdk_home?: string;
+  gc?: string;
+  attach?: string;
+  actuator?: string | null;
+  gc_log?: string | null;
+}
+
+export interface DiagnosticsWindow {
+  seconds?: number;
+  interval_ms?: number;
+  ticks?: number;
+  dumps?: number;
+  histo?: string;
+}
+
+export interface DiagnosticsHeap {
+  used_mb?: number | null;
+  committed_mb?: number | null;
+  max_mb?: number | null;
+  pct?: number | null;
+}
+
+export interface DiagnosticsRegions {
+  eden_mb?: number | null;
+  eden_capacity_mb?: number | null;
+  old_mb?: number | null;
+  old_capacity_mb?: number | null;
+  survivor_mb?: number | null;
+  survivor_capacity_mb?: number | null;
+}
+
+export interface DiagnosticsNonHeap {
+  metaspace_mb?: number | null;
+  metaspace_capacity_mb?: number | null;
+  metaspace_max_mb?: number | null;
+  metaspace_pct?: number | null;
+  ccs_mb?: number | null;
+  codecache_mb?: number | null;
+}
+
+export interface DiagnosticsGc {
+  ygc?: number | null;
+  ygct_ms?: number | null;
+  fgc?: number | null;
+  fgct_ms?: number | null;
+  gc_time_pct?: number | null;
+  last_cause?: string | null;
+  metaspace_pct?: number | null;
+}
+
+export interface DiagnosticsGcDelta {
+  ygc?: number | null;
+  ygct_ms?: number | null;
+  fgc?: number | null;
+  fgct_ms?: number | null;
+}
+
+export interface DiagnosticsProcess {
+  rss_mb?: number | null;
+  vsz_mb?: number | null;
+  cpu_pct?: number | null;
+  threads?: number | null;
+  fds?: number | null;
+  fd_limit?: number | null;
+  uptime_s?: number | null;
+}
+
+export interface DiagnosticsDisk {
+  path?: string;
+  total_gb?: number | null;
+  used_pct?: number | null;
+}
+
+export interface DiagnosticsSystem {
+  cores?: number | null;
+  load1?: number | null;
+  load5?: number | null;
+  load15?: number | null;
+  mem_total_mb?: number | null;
+  mem_available_mb?: number | null;
+  swap_used_mb?: number | null;
+  disk?: DiagnosticsDisk;
+  cgroup_limit_mb?: number | null;
+}
+
+export interface DiagnosticsThreadInfo {
+  live?: number | null;
+  daemon?: number | null;
+  peak?: number | null;
+  states?: Record<string, number>;
+}
+
+export interface DiagnosticsJvm {
+  version?: string;
+  max_heap_mb?: number | null;
+  heap?: DiagnosticsHeap;
+  regions?: DiagnosticsRegions;
+  nonheap?: DiagnosticsNonHeap;
+  gc?: DiagnosticsGc;
+  gc_delta?: DiagnosticsGcDelta;
+  threads?: DiagnosticsThreadInfo;
+  flags?: { xmx?: string; xms?: string; gc?: string; nmt?: boolean };
+  virtual_threads?: { supported?: boolean; count?: number | null };
+}
+
+export interface DiagnosticsSeriesPoint {
+  t: number;
+  ts?: number | null;
+  rss_mb?: number | null;
+  threads?: number | null;
+  fds?: number | null;
+  cpu_pct?: number | null;
+  heap_used_mb?: number | null;
+  old_used_mb?: number | null;
+  metaspace_mb?: number | null;
+  gc_ms?: number | null;
+}
+
+export interface DiagnosticsHotMethod {
+  frame: string;
+  samples: number;
+  pct?: number | null;
+  state?: string;
+  app?: boolean;
+}
+
+export interface DiagnosticsHotStack {
+  count: number;
+  pct?: number | null;
+  frames: string[];
+}
+
+export interface DiagnosticsLock {
+  lock: string;
+  class?: string;
+  waiters: number;
+  blocked?: number;
+  parked?: number;
+  owner?: string;
+  owners?: string[];
+  threads?: string[];
+}
+
+export interface DiagnosticsDeadlock {
+  threads: string[];
+  locks?: string[];
+  reported?: boolean;
+}
+
+export interface DiagnosticsPool {
+  prefix: string;
+  count: number;
+  blocked?: number;
+  waiting?: number;
+}
+
+export interface DiagnosticsThreadRun {
+  name: string;
+  nid?: string;
+  state?: string;
+  daemon?: boolean;
+  cpu_pct?: number | null;
+  top_frame?: string;
+}
+
+export interface DiagnosticsThreads {
+  pools?: DiagnosticsPool[];
+  top_cpu?: DiagnosticsThreadRun[];
+  hot_methods?: DiagnosticsHotMethod[];
+  hot_stacks?: DiagnosticsHotStack[];
+  locks?: DiagnosticsLock[];
+  deadlocks?: DiagnosticsDeadlock[];
+  sample_count?: number;
+  states?: Record<string, number>;
+  threads?: DiagnosticsThreadRun[];
+  threads_total?: number;
+}
+
+export interface DiagnosticsHistoClass {
+  class: string;
+  display?: string;
+  instances: number;
+  bytes: number;
+  pct?: number | null;
+}
+
+export interface DiagnosticsGrowingClass {
+  class: string;
+  display?: string;
+  instances_delta: number;
+  bytes_delta: number;
+  since?: string;
+}
+
+export interface DiagnosticsMemory {
+  histo_mode?: string | null;
+  histo_pause_ms?: number | null;
+  top_classes?: DiagnosticsHistoClass[];
+  growing?: DiagnosticsGrowingClass[];
+  signals?: DiagnosticsFinding[];
+}
+
+export interface DiagnosticsFinding {
+  rule: string;
+  severity: FindingSeverity;
+  title: string;
+  detail?: string;
+  evidence?: string[];
+  suggestion?: string;
+}
+
+export interface DiagnosticsAi {
+  enabled?: boolean;
+  model?: string | null;
+  generated_at?: string | null;
+  prompt_version?: string;
+  summary?: string | null;
+  hypotheses?: Array<{ cause: string; confidence?: number; evidence?: string[]; verify?: string }>;
+  next_steps?: string[];
+  unknowns?: string[];
+  usage?: Record<string, number>;
+  error?: string;
+}
+
+export interface DiagnosticsAiPreview {
+  enabled: boolean;
+  model?: string;
+  bytes: number;
+  evidence: unknown;
+  reason?: string;
+  cached?: DiagnosticsAi | null;
+}
+
+export interface DiagnosticsAiResponse {
+  ai: DiagnosticsAi;
+  cached?: boolean;
+}
+
+export interface LlmSettings {
+  enabled: boolean;
+  base_url: string;
+  model: string;
+  api_key_env: string;
+  api_key_file: string;
+  timeout: number;
+  max_tokens: number;
+  max_evidence_kb: number;
+  allow_hostnames: boolean;
+  has_key: boolean;
+  key_source?: string;
+  key_file_path?: string;
+}
+
+export interface LlmSettingsInput {
+  enabled?: boolean;
+  base_url?: string;
+  model?: string;
+  api_key_env?: string;
+  api_key_file?: string;
+  timeout?: number;
+  max_tokens?: number;
+  max_evidence_kb?: number;
+  allow_hostnames?: boolean;
+  /** 只用于写入 Key，不会回传。 */
+  api_key?: string;
+  clear_key?: boolean;
+}
+
+export interface DiagnosticsReport {
+  report_version?: number;
+  job: string;
+  project: string;
+  host?: string;
+  started?: string;
+  ended?: string;
+  duration?: number | null;
+  partial?: boolean;
+  state?: JobState | string;
+  source?: DiagnosticsSource;
+  window?: DiagnosticsWindow;
+  process?: DiagnosticsProcess;
+  system?: DiagnosticsSystem;
+  jvm?: DiagnosticsJvm;
+  series?: DiagnosticsSeriesPoint[];
+  threads?: DiagnosticsThreads;
+  memory?: DiagnosticsMemory;
+  findings?: DiagnosticsFinding[];
+  ai?: DiagnosticsAi;
+  raw?: { stack_available?: boolean; histo_available?: boolean; truncated?: boolean };
+  error?: string;
+}
+
+export interface DiagnosticsMeta {
+  id: string;
+  job: string;
+  project: string;
+  project_name?: string;
+  host?: string;
+  state?: string;
+  started?: string;
+  ended?: string;
+  duration?: number | null;
+  summary?: string;
+  severity?: FindingSeverity | '';
+  findings?: number;
+  source?: DiagnosticsSource;
+  window?: DiagnosticsWindow;
+  error?: string;
+}
+
+export interface DiagnosticsListResponse {
+  items: DiagnosticsMeta[];
 }

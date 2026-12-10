@@ -12,7 +12,14 @@ import type {
   ApiErrorBody,
   BuildProbe,
   BuildSettingsInput,
+  DiagnoseRequest,
+  DiagnosticsAiPreview,
+  DiagnosticsAiResponse,
+  DiagnosticsListResponse,
+  DiagnosticsReport,
   GenerateKeyInput,
+  LlmSettings,
+  LlmSettingsInput,
   GenerateKeyResponse,
   HistoryQuery,
   HistoryResponse,
@@ -390,6 +397,88 @@ export async function loadLogs(
   if (options.project) params.set('project', options.project);
   if (options.limit !== undefined) params.set('limit', String(options.limit));
   return request<LogsResponse>(withQuery('/api/logs', params), { signal });
+}
+
+/* ------------------------------------------------------------------ */
+/* 运行时诊断                                                          */
+/* ------------------------------------------------------------------ */
+
+export async function startDiagnose(
+  projectId: string,
+  options: DiagnoseRequest,
+  signal?: AbortSignal,
+): Promise<ActionResponse> {
+  return request<ActionResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/action/diag`,
+    { method: 'POST', body: options, signal },
+  );
+}
+
+export async function loadDiagnostics(
+  jobId: string,
+  signal?: AbortSignal,
+): Promise<DiagnosticsReport> {
+  return request<DiagnosticsReport>(
+    `/api/diagnostics/${encodeURIComponent(jobId)}`,
+    { signal },
+  );
+}
+
+export async function loadDiagnosticsList(
+  projectId: string,
+  limit = 10,
+  signal?: AbortSignal,
+): Promise<DiagnosticsListResponse> {
+  return request<DiagnosticsListResponse>(
+    withQuery(`/api/projects/${encodeURIComponent(projectId)}/diagnostics`, new URLSearchParams({ limit: String(limit) })),
+    { signal },
+  );
+}
+
+export async function loadDiagnosticsRaw(
+  jobId: string,
+  kind: 'stack' | 'jstat' | 'histo',
+  signal?: AbortSignal,
+): Promise<string> {
+  return request<string>(
+    withQuery(`/api/diagnostics/${encodeURIComponent(jobId)}/raw`, new URLSearchParams({ kind })),
+    { signal },
+  );
+}
+
+export async function previewDiagnosticsAi(
+  jobId: string,
+  signal?: AbortSignal,
+): Promise<DiagnosticsAiPreview> {
+  return request<DiagnosticsAiPreview>(
+    `/api/diagnostics/${encodeURIComponent(jobId)}/ai/preview`,
+    { signal },
+  );
+}
+
+export async function runDiagnosticsAi(
+  jobId: string,
+  force = false,
+): Promise<DiagnosticsAiResponse> {
+  return request<DiagnosticsAiResponse>(
+    `/api/diagnostics/${encodeURIComponent(jobId)}/ai`,
+    { method: 'POST', body: { confirm: true, force } },
+  );
+}
+
+export async function loadLlmSettings(signal?: AbortSignal): Promise<LlmSettings> {
+  return request<LlmSettings>('/api/diagnostics/settings', { signal });
+}
+
+export async function saveLlmSettings(
+  settings: LlmSettingsInput,
+  signal?: AbortSignal,
+): Promise<LlmSettings> {
+  return request<LlmSettings>('/api/diagnostics/settings', {
+    method: 'POST',
+    body: settings,
+    signal,
+  });
 }
 
 export async function loadJob(
