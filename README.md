@@ -29,6 +29,8 @@ python panel.py
   目标机只要有 SSH、`bash`、`tar`、`mktemp` 和写目标目录的权限。
 - **启动方式三选一**：启动脚本（`program.sh start/stop`）、启动命令（`exec_start`）、Tomcat（`tc-restart.sh`）。
 - **失败自动还原**：启动脚本失败 → 把 `bak/app/<时间戳>` 换回 `app/`。
+- **实时日志**：每个项目自己配日志源（当前文件 + 历史目录 + 通配），网页实时 `tail -F`、
+  看轮转历史、按关键字检索；不再需要 SSH 上去手工 `tail -f`。
 - **本地状态落盘**：项目配置在 `panel/projects.json`，发布历史在 `panel/data/history.jsonl`，
   构建产物在 `panel/data/pkg/`。重启面板不丢；但运行中的作业和实时日志只在内存，会丢。
 - **数据边界**：发布只换代码，不迁移数据库/上传文件；不要把需要保留的数据写进 `app/`。
@@ -239,7 +241,7 @@ deploy-pipeline/
 │   ├── projects.example.json      项目配置样例（多项目/多主机）
 │   ├── static/                    页面（无构建步骤，原生 JS）
 │   ├── data/                      本地运行数据（历史 + 产物包 + 诊断报告，已 gitignore）
-│   ├── test_panel.py              单元/接口测试（193 项）
+│   ├── test_panel.py              单元/接口测试（210 项）
 │   ├── test_diagnostics.py        运行时诊断解析测试（15 项）
 │   ├── test_llm.py                LLM 证据包 / 脱敏 / 输出解析（9 项）
 │   ├── test_simple_e2e.py         真跑发布链路的端到端测试（7 项）

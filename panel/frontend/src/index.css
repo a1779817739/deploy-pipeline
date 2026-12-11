@@ -128,6 +128,22 @@
   .scrollbar-thin { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
   .scrollbar-thin::-webkit-scrollbar { width: 8px; height: 8px; }
   .scrollbar-thin::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
+  /* 深色日志终端：纵向/横向滚动条都要看得见 */
+  .log-scroll {
+    /* 不用 scrollbar-width/color：Chromium 下会改用原生细滚动条，
+       ::-webkit-scrollbar 的自定义样式就不生效了。 */
+  }
+  .log-scroll::-webkit-scrollbar { width: 12px; height: 12px; }
+  .log-scroll::-webkit-scrollbar-track { background: rgba(255, 255, 255, 0.07); }
+  .log-scroll::-webkit-scrollbar-thumb {
+    background: rgba(203, 213, 225, 0.75);
+    border: 2px solid #0b0f17;
+    border-radius: 999px;
+    min-height: 40px;
+    min-width: 40px;
+  }
+  .log-scroll::-webkit-scrollbar-thumb:hover { background: rgba(226, 232, 240, 0.8); }
+  .log-scroll::-webkit-scrollbar-corner { background: #0b0f17; }
   .text-balance { text-wrap: balance; }
   .animate-in { animation: panel-in 180ms cubic-bezier(.22,.8,.28,1); }
   .animate-out { animation: panel-out 140ms ease-in; }

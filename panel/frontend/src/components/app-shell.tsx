@@ -10,6 +10,7 @@ import {
   Menu,
   Moon,
   RefreshCw,
+  ScrollText,
   Search,
   Sparkles,
   Sun,
@@ -24,6 +25,7 @@ import { cn } from '@/lib/utils';
 const navigation = [
   { to: '/projects', label: '项目概览', icon: Boxes },
   { to: '/activity', label: '最近活动', icon: Activity },
+  { to: '/logs', label: '实时日志', icon: ScrollText },
   { to: '/settings/build', label: '构建环境', icon: Hammer },
   { to: '/settings/ai', label: 'AI 模型', icon: Sparkles },
   { to: '/settings/keys', label: 'SSH 密钥库', icon: KeyRound },

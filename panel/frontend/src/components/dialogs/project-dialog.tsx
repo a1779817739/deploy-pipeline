@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import {
   AlertCircle,
+  FileText,
   FolderCog,
   Hammer,
   KeyRound,
@@ -31,8 +32,10 @@ import {
   TabsTrigger,
 } from '@/components/ui';
 import { usePanel } from '@/components/panel-provider';
+import { LogSourcesEditor } from '@/components/log-sources-editor';
 import { DEPLOY_MODES, HEALTH_METHOD_OPTIONS, TRANSPORT_MODES } from '@/lib/constants';
-import type { DeployMode, PanelDefaults, Project, ProjectInput, Transport } from '@/lib/types';
+import { defaultLogSources } from '@/lib/log-utils';
+import type { DeployMode, LogSourceConfig, PanelDefaults, Project, ProjectInput, Transport } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
 export interface ProjectDialogProps {
@@ -76,6 +79,7 @@ type ProjectFormState = {
   health_gate: boolean;
   keep_releases: string;
   health_retries: string;
+  log_sources: LogSourceConfig[];
 };
 
 const emptyForm: ProjectFormState = {
@@ -113,6 +117,7 @@ const emptyForm: ProjectFormState = {
   health_gate: true,
   keep_releases: '',
   health_retries: '',
+  log_sources: [],
 };
 
 function text(value: string | number | null | undefined): string {
@@ -192,6 +197,10 @@ function createForm(project: Project | null | undefined, defaults: PanelDefaults
     health_gate: project.health_gate !== false,
     keep_releases: text(project.keep_releases),
     health_retries: text(project.health_retries),
+    // null/undefined = 还没配置，按项目 id 展示默认两行；显式 [] 表示用户不要日志源
+    log_sources: Array.isArray(project.log_sources)
+      ? project.log_sources.map((row) => ({ ...row }))
+      : defaultLogSources(project.id),
   };
 }
 
@@ -251,6 +260,7 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
+  const [logSourcesTouched, setLogSourcesTouched] = useState(false);
   const isEditing = Boolean(project);
   const isTomcat = form.deploy_mode === 'tomcat';
   const selectedKey = keys.find((key) => key.id === form.ssh_key_ref);
@@ -260,6 +270,7 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
     if (!open) return;
     setForm(createForm(project, config.defaults));
     setRemoteRootTouched(Boolean(project?.remote_root));
+    setLogSourcesTouched(Boolean(project));
     setActiveTab('basic');
     setError('');
   }, [open, project, config.defaults]);
@@ -318,6 +329,19 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
       health_gate: form.health_gate,
       keep_releases: parseNumber(form.keep_releases),
       health_retries: parseNumber(form.health_retries),
+      // 新项目没动过日志源就不传，后端按项目 ID 自动推导；老项目/清空过则原样提交
+      log_sources: (logSourcesTouched || form.log_sources.length > 0)
+        ? form.log_sources
+          .map((row) => ({
+            id: row.id.trim(),
+            name: (row.name ?? '').trim(),
+            path: row.path.trim(),
+            history_dir: (row.history_dir ?? '').trim(),
+            history_glob: (row.history_glob ?? '').trim(),
+            encoding: (row.encoding ?? '').trim() || 'utf-8',
+          }))
+          .filter((row) => row.path)
+        : undefined,
     };
   }
 
@@ -401,10 +425,11 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
             value={isTomcat && normalizeTomcatHome(form.tomcat_home) ? `${normalizeTomcatHome(form.tomcat_home)}/webapps` : ''}
           />
           <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-h-0 flex-1 flex-col gap-0">
-            <TabsList className="mx-4 grid w-auto shrink-0 grid-cols-4 sm:mx-6" aria-label="项目配置分类">
+            <TabsList className="mx-4 grid w-auto shrink-0 grid-cols-5 sm:mx-6" aria-label="项目配置分类">
               <TabsTrigger value="basic" className="px-1.5 text-xs sm:px-3 sm:text-sm"><FolderCog className="hidden sm:block" aria-hidden="true" />基础</TabsTrigger>
               <TabsTrigger value="build" className="px-1.5 text-xs sm:px-3 sm:text-sm"><Hammer className="hidden sm:block" aria-hidden="true" />构建</TabsTrigger>
               <TabsTrigger value="server" className="px-1.5 text-xs sm:px-3 sm:text-sm"><Server className="hidden sm:block" aria-hidden="true" />服务器</TabsTrigger>
+              <TabsTrigger value="logs" className="px-1.5 text-xs sm:px-3 sm:text-sm"><FileText className="hidden sm:block" aria-hidden="true" />日志</TabsTrigger>
               <TabsTrigger value="advanced" className="px-1.5 text-xs sm:px-3 sm:text-sm"><SlidersHorizontal className="hidden sm:block" aria-hidden="true" />高级</TabsTrigger>
             </TabsList>
 
@@ -974,6 +999,24 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
                     </div>
                   </FormSection>
                 ) : null}
+              </div>
+            </TabsContent>
+
+            <TabsContent value="logs" className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6 sm:py-6">
+              <div className="space-y-6">
+                <FormSection
+                  title="实时日志"
+                  description="每个服务的日志文件名不同：填当前日志文件、历史目录和历史文件通配。不配置时按项目 ID 自动推导 info/error 两行。"
+                >
+                  <LogSourcesEditor
+                    value={form.log_sources}
+                    projectId={form.id}
+                    onChange={(next) => {
+                      setLogSourcesTouched(true);
+                      updateField('log_sources', next);
+                    }}
+                  />
+                </FormSection>
               </div>
             </TabsContent>
           </Tabs>

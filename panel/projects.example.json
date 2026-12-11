@@ -53,7 +53,25 @@
         "10.0.2.11"
       ],
       "ssh_key_ref": "prod-key",
-      "keep_releases": 3
+      "keep_releases": 3,
+      "log_sources": [
+        {
+          "id": "info",
+          "name": "info 日志",
+          "path": "{root}/logs/order-service-info.log",
+          "history_dir": "{root}/logs/info",
+          "history_glob": "order-service-info-*.log",
+          "encoding": "utf-8"
+        },
+        {
+          "id": "error",
+          "name": "error 日志",
+          "path": "{root}/logs/order-service-error.log",
+          "history_dir": "{root}/logs/error",
+          "history_glob": "order-service-error-*.log",
+          "encoding": "utf-8"
+        }
+      ]
     },
     {
       "id": "web-portal",

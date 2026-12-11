@@ -19,12 +19,14 @@ deploy-panel — 多项目一键「本地构建 → 打包 → 上传 → 部署
 """
 
 import argparse
+import codecs
 import datetime
 import fnmatch
 import hashlib
 import json
 import mimetypes
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -35,6 +37,7 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
@@ -117,6 +120,24 @@ DEFAULT_CONFIG = {
     # 只留最近 N 天。面板启动时清一次，之后每 6 小时清一次；0 = 关掉自动清理。
     # 构建包（data/pkg）另有两个旋钮：按天删 + 每个项目至少留最近几个。
     "retention": {"days": 7, "keep_pkg_days": 7, "keep_pkg_copies": 3},
+    # 实时日志：每个项目在 log_sources 里配自己的当前日志/历史目录。
+    # 这里只放全局上限，避免单个面板被日志流拖垮。
+    "logs": {
+        "tail_lines": 200,
+        "read_tail_lines": 500,
+        "max_line_bytes": 8192,
+        "max_buffer_lines": 5000,
+        "max_streams": 5,
+        "max_stream_minutes": 60,
+        "ping_seconds": 15,
+        "history_max_files": 50,
+        "dir_list_timeout_seconds": 15,
+        "search_timeout_seconds": 20,
+        "search_max_matches": 500,
+        "search_max_bytes": 5 * 1024 * 1024,
+        "search_context_max": 10,
+        "max_download_bytes": 100 * 1024 * 1024,
+    },
     # 运行时诊断：按需采集，不常驻。LLM 默认关闭，开启后也要先预览再发送。
     "diagnostics": {
         "enabled": True,
@@ -912,6 +933,7 @@ def validate_project(p):
     hp = int(p.get("health_port") or 0)
     if hp and not (0 < hp < 65536):
         raise ValueError("health_port 必须是 1~65535 的端口：%r" % hp)
+    validate_log_sources(p)
     return True
 
 
@@ -1995,8 +2017,12 @@ def remote_sha256(job, project, host, path):
     return out.split()[0].strip()
 
 
-def run_remote_capture(job, project, host, script, args=(), timeout=120):
-    """执行并捕获输出（用于 status / history / health 这类要解析结果的查询）。"""
+def run_remote_capture(job, project, host, script, args=(), timeout=120,
+                      encoding="utf-8"):
+    """执行并捕获输出（用于 status / history / health 这类要解析结果的查询）。
+
+    encoding 默认 utf-8；实时日志读取/检索会按源配置传 gbk 等。
+    """
     args = [str(a) for a in args]
     if is_local(project):
         tmp = tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8")
@@ -2007,7 +2033,7 @@ def run_remote_capture(job, project, host, script, args=(), timeout=120):
             env.update({k: str(v) for k, v in local_env(project).items()})
             p = subprocess.run([bash(), tmp.name] + args, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, timeout=timeout, env=env)
-            return p.returncode, strip_ssh_noise(p.stdout.decode("utf-8", "replace"))
+            return p.returncode, strip_ssh_noise(p.stdout.decode(encoding, "replace"))
         finally:
             try:
                 os.unlink(tmp.name)
@@ -2016,7 +2042,542 @@ def run_remote_capture(job, project, host, script, args=(), timeout=120):
     cmd = "bash -s -- " + " ".join(shlex.quote(a) for a in args)
     p = subprocess.run(ssh_prefix(project, host) + [cmd], input=script.encode("utf-8"),
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
-    return p.returncode, strip_ssh_noise(p.stdout.decode("utf-8", "replace"))
+    return p.returncode, strip_ssh_noise(p.stdout.decode(encoding, "replace"))
+
+
+# --------------------------------------------------------------------------
+# 实时日志
+# --------------------------------------------------------------------------
+#
+# 每个服务的日志文件名/目录都不一样（例如 statistics-server 是
+#   {root}/logs/statistics-server-info.log
+#   {root}/logs/info/statistics-server-info-2026-12-10.0.log
+# ），所以日志源按项目配置（projects.json → log_sources）：
+#   path          当前日志文件（可实时 tail）
+#   history_dir   历史文件目录（只读）
+#   history_glob  历史文件名通配（只匹配 basename）
+# 没配置时按项目 id 推导 info/error 两行（见 _default_log_sources）。
+#
+# 安全边界：API 只收 source id；路径只来自项目配置，不接受前端传 path。
+
+LOG_SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+LOG_STREAM_LOCK = threading.Lock()
+LOG_STREAMS = {}            # "pid|host|source" -> 连接数
+
+CATALOG_LOCK = threading.Lock()
+CATALOG_CACHE = {}          # (project_id, host) -> (fetched_at, catalog)
+CATALOG_TTL = 30            # 秒
+
+
+def _cfg_int(section, key, default, low=0, high=None):
+    raw = (CFG.get(section) or {}).get(key, default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    value = max(low, value)
+    return min(value, high) if high is not None else value
+
+
+def log_cfg():
+    """读取并钳制实时日志参数（改配置无需重启逻辑）。"""
+    return {
+        "tail_lines": _cfg_int("logs", "tail_lines", 200, 1, 5000),
+        "read_tail_lines": _cfg_int("logs", "read_tail_lines", 500, 1, 5000),
+        "max_line_bytes": _cfg_int("logs", "max_line_bytes", 8192, 256, 65536),
+        "max_buffer_lines": _cfg_int("logs", "max_buffer_lines", 5000, 100, 20000),
+        "max_streams": _cfg_int("logs", "max_streams", 5, 1, 20),
+        "max_stream_minutes": _cfg_int("logs", "max_stream_minutes", 60, 1, 240),
+        "ping_seconds": _cfg_int("logs", "ping_seconds", 15, 5, 55),
+        "history_max_files": _cfg_int("logs", "history_max_files", 50, 1, 500),
+        "dir_list_timeout_seconds": _cfg_int("logs", "dir_list_timeout_seconds", 15, 3, 60),
+        "search_timeout_seconds": _cfg_int("logs", "search_timeout_seconds", 20, 3, 120),
+        "search_max_matches": _cfg_int("logs", "search_max_matches", 500, 1, 2000),
+        "search_max_bytes": _cfg_int("logs", "search_max_bytes", 5 * 1024 * 1024, 65536, 50 * 1024 * 1024),
+        "search_context_max": _cfg_int("logs", "search_context_max", 10, 0, 50),
+        "max_download_bytes": _cfg_int("logs", "max_download_bytes", 100 * 1024 * 1024, 1048576, 1024 * 1024 * 1024),
+    }
+
+
+def _expand_log_path(project, value):
+    """展开 {root} / {id} 占位，统一反斜杠。"""
+    root = str(project.get("remote_root") or "").replace("\\", "/").rstrip("/")
+    text = str(value or "").strip().replace("\\", "/")
+    return text.replace("{root}", root).replace("{id}", str(project.get("id") or ""))
+
+
+def _default_log_sources(project):
+    """没配置 log_sources 时，按项目 id 推导 info/error 两行。
+
+    statistics-server 会推导出：
+      {root}/logs/statistics-server-info.log
+      {root}/logs/statistics-server-error.log
+    历史目录分别是 {root}/logs/info 和 {root}/logs/error。
+    """
+    pid = str(project.get("id") or "")
+    if not pid:
+        return []
+    return [
+        {"id": "info", "name": "info 日志",
+         "path": "{root}/logs/{id}-info.log",
+         "history_dir": "{root}/logs/info",
+         "history_glob": "{id}-info-*.log"},
+        {"id": "error", "name": "error 日志",
+         "path": "{root}/logs/{id}-error.log",
+         "history_dir": "{root}/logs/error",
+         "history_glob": "{id}-error-*.log"},
+    ]
+
+
+def log_source_configs(project):
+    """项目实际生效的日志源配置（显式 log_sources 优先，否则按 id 推导）。
+
+    字段缺失 / null = 没配置，按 id 推导；
+    显式空数组 [] = 明确不要日志源，页面显示「去配置」。
+    """
+    raw = project.get("log_sources")
+    if raw is None:
+        raw = _default_log_sources(project)
+    out, seen = [], set()
+    for index, item in enumerate(raw or []):
+        if isinstance(item, str):
+            item = {"path": item}
+        if not isinstance(item, dict):
+            continue
+        path = _expand_log_path(project, item.get("path"))
+        if not path.startswith("/"):
+            continue  # 路径不合法就跳过，页面显示「没有可用日志源」
+        sid = str(item.get("id") or ("info" if index == 0 else "log%d" % (index + 1))).strip().lower()
+        if not LOG_SOURCE_ID_RE.match(sid):
+            sid = "log%d" % (index + 1)
+        base, n = sid, 2
+        while sid in seen:
+            sid = "%s-%d" % (base, n)
+            n += 1
+        seen.add(sid)
+        glob = str(item.get("history_glob") or "").strip()
+        glob = glob.replace("{id}", str(project.get("id") or ""))
+        if not glob or "/" in glob:
+            glob = "%s-%s-*.log" % (project.get("id") or "", sid)
+        try:
+            max_history = int(item.get("max_history_files") or log_cfg()["history_max_files"])
+        except (TypeError, ValueError):
+            max_history = log_cfg()["history_max_files"]
+        history_dir = _expand_log_path(project, item.get("history_dir"))
+        if history_dir and not history_dir.startswith("/"):
+            history_dir = ""   # 历史目录必须是绝对路径，否则不做历史列举
+        out.append({
+            "id": sid,
+            "name": str(item.get("name") or os.path.basename(path) or sid),
+            "path": path,
+            "history_dir": history_dir,
+            "history_glob": glob,
+            "encoding": str(item.get("encoding") or "utf-8"),
+            "max_history_files": max_history,
+        })
+    return out
+
+
+def validate_log_sources(project):
+    """保存前严格校验；非法直接 ValueError（POST /api/projects 返回 400）。"""
+    raw = project.get("log_sources")
+    if raw is None:
+        return True          # 没配置 = 用默认推导，合法
+    if not isinstance(raw, list):
+        raise ValueError("log_sources 必须是数组")
+    seen = set()
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError("log_sources[%d] 必须是对象" % index)
+        path = _expand_log_path(project, item.get("path"))
+        if not path.startswith("/"):
+            raise ValueError("log_sources[%d].path 必须是绝对路径：%r" % (index, path))
+        history_dir = _expand_log_path(project, item.get("history_dir"))
+        if history_dir and not history_dir.startswith("/"):
+            raise ValueError("log_sources[%d].history_dir 必须是绝对路径：%r"
+                             % (index, history_dir))
+        glob = str(item.get("history_glob") or "").strip()
+        if glob and "/" in glob:
+            raise ValueError("log_sources[%d].history_glob 只能是文件名通配：%r"
+                             % (index, glob))
+        sid = str(item.get("id") or "").strip().lower()
+        if sid:
+            if not LOG_SOURCE_ID_RE.match(sid):
+                raise ValueError("log_sources[%d].id 不合法：%r" % (index, sid))
+            if sid in seen:
+                raise ValueError("log_sources id 重复：%r" % sid)
+            seen.add(sid)
+        encoding = str(item.get("encoding") or "utf-8").strip() or "utf-8"
+        try:
+            codecs.lookup(encoding)
+        except LookupError:
+            raise ValueError("log_sources[%d].encoding 不认识：%r" % (index, encoding))
+    return True
+
+
+def _history_id(name):
+    sid = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-")
+    if len(sid) > 60:
+        # 文件名太长时保留可读前缀 + 短摘要，避免截断后两个文件撞 id
+        sid = sid[:48] + "-" + hashlib.sha1(name.encode("utf-8", "replace")).hexdigest()[:8]
+    return "hist-" + (sid or "log")
+
+
+def _parse_listings(out):
+    """把 @@DIR 分段输出拆成 {sid: 行文本} 和 {sid: 错误文案}。"""
+    listings, errors, current = {}, {}, ""
+    for line in out.splitlines():
+        if line.startswith("@@DIR "):
+            current = line.split(" ", 1)[1].strip()
+            listings.setdefault(current, [])
+        elif line.startswith("@@ERR "):
+            errors[current] = line.split("@@ERR ", 1)[1].strip()
+        elif current and (line.startswith("find:") or "Permission denied" in line):
+            # find 自己的报错（权限/不支持 -printf）不该当成文件名
+            errors[current] = line.strip()
+        elif current:
+            listings[current].append(line)
+    return {k: "\n".join(v) for k, v in listings.items()}, errors
+
+
+def log_catalog_of(project, listings=None, errors=None):
+    """current + history 两类源。
+
+    listings: {source_id: 远端 find 输出}，每行 "文件名<TAB>mtime<TAB>size"；
+    errors:   {source_id: 错误文案}（目录不存在/无权限）。
+    两者都为空时只返回 current（保存配置后预览用）。
+    """
+    listings = listings or {}
+    errors = errors or {}
+    current, history, failures = [], [], []
+    for conf in log_source_configs(project):
+        current.append({
+            "id": conf["id"], "name": conf["name"], "kind": "current",
+            "source": conf["id"], "path": conf["path"],
+            "encoding": conf["encoding"],
+        })
+        if conf["id"] in errors:
+            failures.append({"source": conf["id"], "message": errors[conf["id"]]})
+            continue
+        if not conf["history_dir"]:
+            continue
+        found = []
+        for line in listings.get(conf["id"], "").splitlines():
+            parts = line.split("\t")
+            name = parts[0].strip()
+            if not name or "/" in name or name in (".", "..") or name == os.path.basename(conf["path"]):
+                continue
+            if not fnmatch.fnmatch(name, conf["history_glob"]):
+                continue
+            try:
+                mtime = float(parts[1])
+            except (IndexError, ValueError):
+                mtime = 0.0
+            try:
+                size = int(parts[2])
+            except (IndexError, ValueError):
+                size = 0
+            found.append({
+                "id": "%s@%s" % (conf["id"], _history_id(name)),
+                "name": name, "kind": "history", "source": conf["id"],
+                "path": conf["history_dir"].rstrip("/") + "/" + name,
+                "encoding": conf["encoding"], "mtime": mtime, "size": size,
+            })
+        found.sort(key=lambda item: item["mtime"], reverse=True)
+        history.extend(found[: conf["max_history_files"]])
+    history.sort(key=lambda item: item["mtime"], reverse=True)
+    return {"current": current, "history": history, "errors": failures}
+
+
+def find_log_source(project, source_id, catalog=None):
+    """按 id 找当前或历史源；只认 catalog 里的条目。"""
+    catalog = catalog or log_catalog_of(project)
+    for item in catalog["current"] + catalog["history"]:
+        if item["id"] == source_id:
+            return item
+    raise ValueError("日志源不存在：%s（请先刷新日志列表）" % source_id)
+
+
+def find_current_source(project, source_id=""):
+    """实时流专用：不列历史目录，直接从配置解析 current 源（少一次 SSH）。"""
+    configs = log_source_configs(project)
+    if not configs:
+        raise ValueError("项目没有配置日志源（项目配置 → 实时日志）")
+    chosen = configs[0]
+    if source_id:
+        chosen = next((c for c in configs if c["id"] == source_id), None)
+        if chosen is None:
+            raise ValueError("日志源不存在：%s" % source_id)
+    return {"id": chosen["id"], "name": chosen["name"], "kind": "current",
+            "source": chosen["id"], "path": chosen["path"],
+            "encoding": chosen["encoding"]}
+
+
+# 远端目录列举：argv 是成对的 "源id 目录"，每段以 @@DIR 开头。
+REMOTE_LS = r"""
+set -u
+[ "$#" -ge 2 ] || { echo "@@ERR 没有配置历史目录"; exit 3; }
+while [ "$#" -ge 2 ]; do
+  SID="$1"; DIR="$2"; shift 2
+  echo "@@DIR $SID"
+  if [ ! -d "$DIR" ]; then
+    echo "@@ERR 日志目录不存在：$DIR"
+    continue
+  fi
+  find "$DIR" -maxdepth 1 -type f -printf '%f\t%T@\t%s\n' 2>&1
+done
+"""
+
+REMOTE_TAIL = r"""
+set -u
+FILE="$1"; LINES="${2:-200}"
+if [ ! -e "$FILE" ]; then
+  echo "@@NOTICE file_missing 日志文件暂时不存在，等待创建：$FILE" >&2
+fi
+exec tail -n "$LINES" -F -- "$FILE" 2>&1
+"""
+
+REMOTE_READ = r"""
+set -u
+FILE="$1"; LINES="${2:-500}"
+if [ ! -f "$FILE" ]; then echo "@@ERR 文件不存在：$FILE"; exit 3; fi
+SIZE=$(wc -c < "$FILE" 2>/dev/null || echo 0)
+echo "@@SIZE $SIZE"
+tail -n "$LINES" -- "$FILE" 2>&1
+"""
+
+REMOTE_GREP = r"""
+set -u
+FILE="$1"; PAT="$2"; MODE="$3"; IGN="$4"; BEFORE="$5"; AFTER="$6"; LIMIT="$7"; MAXB="$8"; LOCALE="${9:-}"
+if [ ! -f "$FILE" ]; then echo "@@ERR 日志文件不存在：$FILE"; exit 3; fi
+# Git Bash 的 GNU grep 3.0 在 C locale 下带 -i 会 abort；调用方只在
+# 「本机 Windows + local 模式」时传 C.UTF-8，远端 Linux 保持服务器自己的 locale。
+[ -n "$LOCALE" ] && export LC_ALL="$LOCALE"
+SIZE=$(wc -c < "$FILE" 2>/dev/null || echo 0)
+echo "@@SIZE $SIZE"
+set -- -n
+if [ "$MODE" = "regex" ]; then set -- "$@" -E; else set -- "$@" -F; fi
+[ "$IGN" = "1" ] && set -- "$@" -i
+[ "$BEFORE" -gt 0 ] && set -- "$@" -B "$BEFORE"
+[ "$AFTER" -gt 0 ] && set -- "$@" -A "$AFTER"
+# 不用 timeout：Git Bash 里 Windows 的 timeout.exe 会抢先命中且参数不兼容。
+# 超时由面板侧的 subprocess timeout 兜底；grep -m 本身也会提前停止。
+grep "$@" -m "$LIMIT" -e "$PAT" -- "$FILE" 2>&1 | head -c "$MAXB"
+"""
+
+
+def clear_catalog_cache(project_id):
+    with CATALOG_LOCK:
+        for key in [k for k in CATALOG_CACHE if k[0] == project_id]:
+            CATALOG_CACHE.pop(key, None)
+
+
+def list_log_catalog(project, host, force=False):
+    """一次 SSH 列全部历史目录；失败只影响对应的源。"""
+    key = (project["id"], host)
+    now = time.time()
+    with CATALOG_LOCK:
+        for old in [k for k, v in CATALOG_CACHE.items() if now - v[0] >= CATALOG_TTL]:
+            CATALOG_CACHE.pop(old, None)
+        hit = CATALOG_CACHE.get(key)
+        if hit and not force and now - hit[0] < CATALOG_TTL:
+            return hit[1]
+    pairs = []
+    for conf in log_source_configs(project):
+        if conf["history_dir"]:
+            pairs += [conf["id"], conf["history_dir"]]
+    listings, errors = {}, {}
+    if pairs:
+        rc, out = run_remote_capture(None, project, host, REMOTE_LS, pairs,
+                                     timeout=log_cfg()["dir_list_timeout_seconds"])
+        listings, errors = _parse_listings(out)
+    catalog = log_catalog_of(project, listings, errors)
+    with CATALOG_LOCK:
+        CATALOG_CACHE[key] = (now, catalog)
+    return catalog
+
+
+def spawn_log_tail(project, host, path, lines, encoding="utf-8"):
+    args = [path, str(lines)]
+    if is_local(project):
+        return subprocess.Popen(
+            [bash(), "-c", REMOTE_TAIL, "_"] + args,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding=encoding, errors="replace", bufsize=1,
+        )
+    cmd = "bash -s -- " + " ".join(shlex.quote(a) for a in args)
+    proc = subprocess.Popen(
+        ssh_prefix(project, host) + [cmd],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding=encoding, errors="replace", bufsize=1,
+    )
+    # Windows 文本模式默认把 \n 写成 \r\n，远端 bash 会报 $'\r'。
+    # Popen 没有 newline 参数，改 TextIOWrapper 自己的换行策略。
+    try:
+        proc.stdin.reconfigure(newline="\n")
+    except (AttributeError, ValueError):
+        pass
+    proc.stdin.write(REMOTE_TAIL)
+    proc.stdin.close()
+    return proc
+
+
+def stop_process(proc):
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        if IS_WIN:
+            # Windows 上 terminate 只杀父进程，Git Bash 里的 tail 子进程会留下
+            done = subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=5)
+            if done.returncode == 0:
+                proc.wait(timeout=3)
+                return
+        proc.terminate()
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def read_log_tail(project, host, source, lines):
+    lines = max(1, min(int(lines), 5000))
+    rc, out = run_remote_capture(None, project, host, REMOTE_READ,
+                                 [source["path"], str(lines)],
+                                 timeout=log_cfg()["dir_list_timeout_seconds"] + 10,
+                                 encoding=source.get("encoding") or "utf-8")
+    raw = out.splitlines()
+    if raw and raw[0].startswith("@@ERR "):
+        raise ValueError(raw[0][len("@@ERR "):].strip())
+    size, body = 0, []
+    for line in raw:
+        if line.startswith("@@SIZE "):
+            try:
+                size = int(line.split(" ", 1)[1])
+            except (IndexError, ValueError):
+                size = 0
+        else:
+            body.append(line)
+    enc = source.get("encoding") or "utf-8"
+    for line in body:
+        if line.startswith("tail:"):
+            raise ValueError(line.strip())
+    truncated = size > sum(len(line.encode(enc, "replace")) + 1 for line in body) + 1
+    return {"source": source["id"], "host": host, "path": source["path"],
+            "lines": body, "size": size, "truncated": truncated}
+
+
+def search_project_log(project, host, source, query, mode="fixed", ignore_case=True,
+                       before=2, after=2, limit=500):
+    cfg = log_cfg()
+    limit = max(1, min(int(limit), cfg["search_max_matches"]))
+    before = max(0, min(int(before), cfg["search_context_max"]))
+    after = max(0, min(int(after), cfg["search_context_max"]))
+    args = [source["path"], query, mode, "1" if ignore_case else "0",
+            str(before), str(after), str(limit), str(cfg["search_max_bytes"]),
+            "C.UTF-8" if (IS_WIN and is_local(project)) else ""]
+    started = time.time()
+    rc, out = run_remote_capture(None, project, host, REMOTE_GREP, args,
+                                 timeout=cfg["search_timeout_seconds"] + 5,
+                                 encoding=source.get("encoding") or "utf-8")
+    raw = out.splitlines()
+    if raw and raw[0].startswith("@@ERR "):
+        raise ValueError(raw[0][len("@@ERR "):].strip())
+    size = 0
+    body = []
+    for line in raw:
+        if line.startswith("@@SIZE "):
+            try:
+                size = int(line.split(" ", 1)[1])
+            except (IndexError, ValueError):
+                size = 0
+        else:
+            body.append(line)
+    items, pending, current = [], [], None
+    for line in body:
+        if line == "--":
+            pending, current = [], None
+            continue
+        m = re.match(r"^([0-9]+)([:-])(.*)$", line)
+        if not m:
+            continue
+        lineno, sep, text = int(m.group(1)), m.group(2), m.group(3)
+        if sep == ":":
+            item = {"line": lineno, "text": text,
+                    "before": [t for _, t in pending[-before:]] if before > 0 else [],
+                    "after": []}
+            items.append(item)
+            current, pending = item, []
+        else:
+            if current is not None and lineno > current["line"] and len(current["after"]) < after:
+                current["after"].append(text)
+            else:
+                pending.append((lineno, text))
+                if before > 0 and len(pending) > before:
+                    pending = pending[-before:]
+    if not items:
+        for line in body:
+            if line.startswith("grep:"):
+                # grep 自己的报错（如正则非法）不能当成「0 条命中」
+                raise ValueError(line.strip())
+    truncated = len(items) >= limit or len(out.encode("utf-8", "replace")) >= cfg["search_max_bytes"]
+    return {
+        "project": project.get("id", ""), "source": source["id"], "host": host,
+        "path": source["path"], "query": query, "mode": mode,
+        "ignore_case": bool(ignore_case), "matched": len(items),
+        "truncated": truncated, "scanned_bytes": size,
+        "duration_ms": int((time.time() - started) * 1000), "items": items,
+    }
+
+
+def _acquire_log_stream(key, limit):
+    with LOG_STREAM_LOCK:
+        if sum(LOG_STREAMS.values()) >= limit:
+            return False
+        LOG_STREAMS[key] = LOG_STREAMS.get(key, 0) + 1
+        return True
+
+
+def _release_log_stream(key):
+    with LOG_STREAM_LOCK:
+        left = LOG_STREAMS.get(key, 0) - 1
+        if left > 0:
+            LOG_STREAMS[key] = left
+        else:
+            LOG_STREAMS.pop(key, None)
+
+
+def _log_host(project, qs):
+    host = (qs.get("host") or [""])[0] or (hosts_of(project) or ["localhost"])[0]
+    if project.get("hosts") and host not in project["hosts"]:
+        # 防止拿部署密钥去连任意主机（host 必须来自项目配置）
+        raise ValueError("主机不在项目配置里：%s" % host)
+    return host
+
+
+def _log_source(project, qs, kind="any", live=False):
+    """解析 host + source；live=True 时不列历史目录（实时流用）。"""
+    host = _log_host(project, qs)
+    source_id = (qs.get("source") or [""])[0]
+    if live:
+        return host, find_current_source(project, source_id)
+    fresh = (qs.get("fresh") or [""])[0].lower() in ("1", "true", "yes")
+    catalog = list_log_catalog(project, host, force=fresh)
+    if not source_id:
+        if not catalog["current"]:
+            raise ValueError("项目没有配置日志源（项目配置 → 实时日志）")
+        # 省略 source 时用第一个 current 源（不写死 "info"，项目可能自定义）
+        source_id = catalog["current"][0]["id"]
+    src = find_log_source(project, source_id, catalog)
+    if kind == "current" and src["kind"] != "current":
+        raise ValueError("历史文件不支持实时流，请在「历史」页签查看")
+    return host, src
 
 
 # --------------------------------------------------------------------------
@@ -4303,6 +4864,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- GET 路由 ---------------------------------------------------
     def route_get(self, path, qs):
+        if self.route_project_log(path, qs):
+            return
         if path == "/api/config":
             return self._json({
                 "defaults": defaults(),
@@ -4708,16 +5271,20 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/projects$", path)
         if m:
             body = self._body_json()
+            # 老前端/脚本编辑项目时可能不带 log_sources：沿用原配置，别把日志源冲掉
+            existing = find_project(str(body.get("id") or ""))
+            if existing and "log_sources" not in body:
+                body["log_sources"] = existing.get("log_sources")
             p = normalize_project(body)
             validate_project(p)
             with CFG_LOCK:
-                existing = find_project(p["id"])
                 if existing:
                     p["last_deploy"] = existing.get("last_deploy")
                     CFG["projects"] = [p if x["id"] == p["id"] else x for x in CFG["projects"]]
                 else:
                     CFG["projects"].append(p)
                 save_config()
+            clear_catalog_cache(p["id"])
             return self._json({"ok": True, "project": self.public_project(p)})
 
         m = re.match(r"^/api/projects/([^/]+)/action/([a-z]+)$", path)
@@ -4766,6 +5333,164 @@ class Handler(BaseHTTPRequestHandler):
             return runner(job, project)
         return wrapped
 
+    # ---- 实时日志 ---------------------------------------------------
+    def route_project_log(self, path, qs):
+        """处理 /api/projects/<pid>/log/*；返回 True 表示已处理。"""
+        m = re.match(r"^/api/projects/([^/]+)/log/sources$", path)
+        if m:
+            p = find_project(m.group(1))
+            if not p:
+                self._json({"error": "项目不存在"}, 404)
+                return True
+            try:
+                fresh = (qs.get("fresh") or [""])[0].lower() in ("1", "true", "yes")
+                self._json(list_log_catalog(p, _log_host(p, qs), force=fresh))
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+            except Exception as exc:
+                self._json({"error": "读取日志目录失败：%s" % exc}, 502)
+            return True
+
+        m = re.match(r"^/api/projects/([^/]+)/log/stream$", path)
+        if m:
+            p = find_project(m.group(1))
+            if not p:
+                self._json({"error": "项目不存在"}, 404)
+                return True
+            try:
+                host, src = _log_source(p, qs, live=True)
+                tail = max(1, min(int((qs.get("tail") or ["200"])[0]), 5000))
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+                return True
+            self.stream_project_log(p, src, host, tail)
+            return True
+
+        m = re.match(r"^/api/projects/([^/]+)/log/read$", path)
+        if m:
+            p = find_project(m.group(1))
+            if not p:
+                self._json({"error": "项目不存在"}, 404)
+                return True
+            try:
+                host, src = _log_source(p, qs)
+                default_tail = str(log_cfg()["read_tail_lines"])
+                lines = max(1, min(int((qs.get("tail") or [default_tail])[0]), 5000))
+                self._json(read_log_tail(p, host, src, lines))
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+            except Exception as exc:
+                self._json({"error": "读取日志失败：%s" % exc}, 502)
+            return True
+
+        m = re.match(r"^/api/projects/([^/]+)/log/search$", path)
+        if m:
+            p = find_project(m.group(1))
+            if not p:
+                self._json({"error": "项目不存在"}, 404)
+                return True
+            try:
+                host, src = _log_source(p, qs)
+                query = (qs.get("q") or [""])[0]
+                if not query or len(query) > 200:
+                    raise ValueError("关键字长度必须在 1–200 之间")
+                mode = (qs.get("mode") or ["fixed"])[0].lower()
+                if mode not in ("fixed", "regex"):
+                    raise ValueError("mode 只支持 fixed / regex")
+                ignore_case = ((qs.get("ignore_case") or ["1"])[0].lower()
+                               not in ("0", "false", "no"))
+                before = max(0, min(int((qs.get("before") or ["2"])[0]), 10))
+                after = max(0, min(int((qs.get("after") or ["2"])[0]), 10))
+                limit = max(1, min(int((qs.get("limit") or ["500"])[0]), 2000))
+                self._json(search_project_log(p, host, src, query, mode=mode,
+                                               ignore_case=ignore_case,
+                                               before=before, after=after, limit=limit))
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+            except Exception as exc:
+                self._json({"error": "检索日志失败：%s" % exc}, 502)
+            return True
+
+        return False
+
+    def _sse_write(self, event, payload):
+        """写一帧 SSE；event=None 表示普通 data 帧（前端 onmessage）。"""
+        head = ("event: %s\n" % event) if event else ""
+        body = json.dumps(payload, ensure_ascii=False)
+        self.wfile.write((head + "data: " + body + "\n\n").encode("utf-8"))
+        self.wfile.flush()
+
+    def stream_project_log(self, project, source, host, tail_lines):
+        cfg = log_cfg()
+        key = "%s|%s|%s" % (project["id"], host, source["id"])
+        if not _acquire_log_stream(key, cfg["max_streams"]):
+            return self._json({"error": "同时打开的日志流太多，请先关闭其他标签页"}, 429)
+
+        proc = None
+        try:
+            proc = spawn_log_tail(project, host, source["path"], tail_lines,
+                                  encoding=source.get("encoding") or "utf-8")
+        except Exception as exc:
+            _release_log_stream(key)
+            return self._json({"error": "无法启动日志流：%s" % exc}, 502)
+
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-transform")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.close_connection = True
+
+            log_queue = queue.Queue(maxsize=cfg["max_buffer_lines"])
+
+            def pump():
+                try:
+                    for line in proc.stdout:
+                        text = line.rstrip("\r\n")
+                        if is_ssh_noise(text):
+                            continue        # OpenSSH 10 的后量子告警等，不属于应用日志
+                        log_queue.put(text)
+                finally:
+                    log_queue.put(None)
+
+            threading.Thread(target=pump, daemon=True).start()
+            hello = {"stream_id": uuid.uuid4().hex[:12], "project": project["id"],
+                     "source": source["id"], "name": source.get("name") or source["id"],
+                     "host": host, "path": source["path"],
+                     "started": bj_str(time.time())}
+            self._sse_write("hello", hello)
+            deadline = time.time() + cfg["max_stream_minutes"] * 60
+            seq = 0
+            while time.time() < deadline:
+                try:
+                    item = log_queue.get(timeout=cfg["ping_seconds"])
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    continue
+                if item is None:
+                    if proc.poll() not in (0, None):
+                        self._sse_write("stream_error", {
+                            "code": "tail_exit",
+                            "message": "tail 异常退出（code=%s）" % proc.poll(),
+                        })
+                    break
+                if item.startswith("@@NOTICE "):
+                    parts = item.split(" ", 2)
+                    if len(parts) == 3:
+                        self._sse_write("notice", {"code": parts[1], "text": parts[2]})
+                    continue
+                seq += 1
+                self._sse_write(None, {"seq": seq, "line": item[:cfg["max_line_bytes"]]})
+            self._sse_write("end", {"reason": "timeout" if time.time() >= deadline else "eof"})
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            stop_process(proc)
+            _release_log_stream(key)
+
     # ---- SSE --------------------------------------------------------
     def stream_sse(self, jid):
         j = JOBS.get(jid)
@@ -4809,6 +5534,8 @@ class Handler(BaseHTTPRequestHandler):
     def public_project(self, p):
         q = dict(p)
         q["hosts"] = p.get("hosts") or []
+        # 日志源原样回给前端（保留 {root}/{id} 占位，编辑弹窗直接改）
+        q["log_sources"] = p.get("log_sources")
         # 最近一次健康探测结果（内存里，不写 projects.json），首屏直接可用。
         # 开关关掉时不拿历史结果充数，直接告诉页面「已关闭」。
         if not as_flag(p.get("health_enabled"), True):

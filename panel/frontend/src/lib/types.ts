@@ -134,6 +134,113 @@ export interface LogsResponse {
 
 export type HistoryItem = HistoryRecord;
 
+/** 项目里保存的日志源配置（面板「实时日志」小节编辑这份数据）。 */
+export interface LogSourceConfig {
+  id: string;
+  name?: string;
+  /** 当前日志文件的绝对路径，支持 {root}/{id} 占位 */
+  path: string;
+  /** 历史文件所在目录 */
+  history_dir?: string;
+  /** 历史文件名通配（basename） */
+  history_glob?: string;
+  encoding?: string;
+  max_history_files?: number;
+}
+
+export type LogSourceKind = 'current' | 'history';
+
+/** 后端 /log/sources 返回的当前/历史日志项。 */
+export interface LogSource {
+  id: string;
+  name: string;
+  /** current = 当前日志（可实时）；history = 轮转归档（只读） */
+  kind: LogSourceKind;
+  /** 所属配置源 id：历史项指向它的父源 */
+  source: string;
+  /** 已做 {root}/{id} 替换后的绝对路径 */
+  path: string;
+  encoding?: string;
+  size?: number;
+  mtime?: number;
+}
+
+export interface LogSourcesResponse {
+  current: LogSource[];
+  history: LogSource[];
+  errors?: Array<{ source: string; message: string }>;
+}
+
+export interface LogReadResponse {
+  source: string;
+  host: string;
+  path: string;
+  lines: string[];
+  size: number;
+  truncated: boolean;
+}
+
+export interface LogStreamHello {
+  stream_id: string;
+  project: string;
+  source: string;
+  name?: string;
+  host: string;
+  path: string;
+  started: string;
+}
+
+export interface LogStreamNotice {
+  code: string;
+  text: string;
+}
+
+export interface LogStreamLine {
+  seq: number;
+  line: string;
+}
+
+export interface LogStreamEnd {
+  reason: string;
+  stream_id?: string;
+}
+
+export interface LogStreamErrorEvent {
+  code?: string;
+  message: string;
+}
+
+export interface LogStreamHandlers {
+  onHello?: (payload: LogStreamHello) => void;
+  onNotice?: (payload: LogStreamNotice) => void;
+  onLine?: (payload: LogStreamLine) => void;
+  onEnd?: (payload: LogStreamEnd) => void;
+  onError?: (error: unknown) => void;
+  onOpen?: () => void;
+}
+
+export interface LogSearchItem {
+  line: number;
+  text: string;
+  before: string[];
+  after: string[];
+}
+
+export interface LogSearchResponse {
+  project: string;
+  source: string;
+  host: string;
+  path: string;
+  query: string;
+  mode: 'fixed' | 'regex';
+  ignore_case: boolean;
+  matched: number;
+  truncated: boolean;
+  scanned_bytes: number;
+  duration_ms: number;
+  items: LogSearchItem[];
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -181,6 +288,8 @@ export interface Project {
   keep_releases: number;
   health_retries: number;
   health_interval: number;
+  /** 每个服务自己的日志源；不配置时后端按项目 id 自动推导 info/error 两行 */
+  log_sources?: LogSourceConfig[] | null;
   last_deploy: DeploymentRecord | null;
 }
 

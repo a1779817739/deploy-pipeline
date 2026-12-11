@@ -30,6 +30,15 @@ import type {
   JobSnapshot,
   JobStreamHandlers,
   KeysResponse,
+  LogReadResponse,
+  LogSearchResponse,
+  LogSourcesResponse,
+  LogStreamEnd,
+  LogStreamErrorEvent,
+  LogStreamHandlers,
+  LogStreamHello,
+  LogStreamLine,
+  LogStreamNotice,
   LogsResponse,
   OkResponse,
   PanelConfig,
@@ -397,6 +406,129 @@ export async function loadLogs(
   if (options.project) params.set('project', options.project);
   if (options.limit !== undefined) params.set('limit', String(options.limit));
   return request<LogsResponse>(withQuery('/api/logs', params), { signal });
+}
+
+/* ------------------------------------------------------------------ */
+/* 实时日志（项目配置的当前日志 + 轮转历史）                            */
+/* ------------------------------------------------------------------ */
+
+/** 列项目配置的日志源 + 各源历史文件；页面进入/刷新时调用。 */
+export async function loadLogSources(
+  projectId: string,
+  options: { host?: string; fresh?: boolean } = {},
+  signal?: AbortSignal,
+): Promise<LogSourcesResponse> {
+  const params = new URLSearchParams();
+  if (options.host) params.set('host', options.host);
+  if (options.fresh) params.set('fresh', '1');
+  return request<LogSourcesResponse>(
+    withQuery(`/api/projects/${encodeURIComponent(projectId)}/log/sources`, params),
+    { signal },
+  );
+}
+
+/** 读某个日志文件末尾 N 行（历史文件主要用它）。 */
+export async function readProjectLog(
+  projectId: string,
+  options: { source: string; host?: string; tail?: number },
+  signal?: AbortSignal,
+): Promise<LogReadResponse> {
+  const params = new URLSearchParams({ source: options.source });
+  if (options.host) params.set('host', options.host);
+  if (options.tail !== undefined) params.set('tail', String(options.tail));
+  return request<LogReadResponse>(
+    withQuery(`/api/projects/${encodeURIComponent(projectId)}/log/read`, params),
+    { signal },
+  );
+}
+
+/** 在服务器上对选中的日志文件做全文检索（当前/历史都行）。 */
+export async function searchProjectLog(
+  projectId: string,
+  options: {
+    source?: string;
+    host?: string;
+    q: string;
+    mode?: 'fixed' | 'regex';
+    ignoreCase?: boolean;
+    before?: number;
+    after?: number;
+    limit?: number;
+  },
+  signal?: AbortSignal,
+): Promise<LogSearchResponse> {
+  const params = new URLSearchParams({ q: options.q });
+  if (options.source) params.set('source', options.source);
+  if (options.host) params.set('host', options.host);
+  if (options.mode) params.set('mode', options.mode);
+  if (options.ignoreCase === false) params.set('ignore_case', '0');
+  if (options.before !== undefined) params.set('before', String(options.before));
+  if (options.after !== undefined) params.set('after', String(options.after));
+  if (options.limit !== undefined) params.set('limit', String(options.limit));
+  return request<LogSearchResponse>(
+    withQuery(`/api/projects/${encodeURIComponent(projectId)}/log/search`, params),
+    { signal },
+  );
+}
+
+function parseSsePayload<T>(event: Event): T | null {
+  try {
+    return JSON.parse((event as MessageEvent<string>).data) as T;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 打开项目实时日志流（SSE）。
+ *
+ * 事件：hello / notice / stream_error / end；普通行走默认消息。
+ * 返回的 EventSource 由调用方负责 close（切换项目、停止、卸载时）。
+ */
+export function openLogStream(
+  projectId: string,
+  options: { source?: string; host?: string; tail?: number } = {},
+  handlers: LogStreamHandlers = {},
+): EventSource {
+  if (typeof EventSource === 'undefined') {
+    throw new Error('当前浏览器不支持 EventSource');
+  }
+  const params = new URLSearchParams();
+  if (options.source) params.set('source', options.source);
+  if (options.host) params.set('host', options.host);
+  if (options.tail !== undefined) params.set('tail', String(options.tail));
+
+  const source = new EventSource(
+    withToken(`/api/projects/${encodeURIComponent(projectId)}/log/stream?${params.toString()}`),
+  );
+
+  source.onopen = () => handlers.onOpen?.();
+  source.onmessage = (event: MessageEvent<string>) => {
+    try {
+      const payload = JSON.parse(event.data) as LogStreamLine;
+      if (typeof payload.line === 'string') handlers.onLine?.(payload);
+    } catch {
+      // 忽略无法识别的帧，不中断整条流
+    }
+  };
+  source.addEventListener('hello', (event) => {
+    const payload = parseSsePayload<LogStreamHello>(event);
+    if (payload) handlers.onHello?.(payload);
+  });
+  source.addEventListener('notice', (event) => {
+    const payload = parseSsePayload<LogStreamNotice>(event);
+    if (payload) handlers.onNotice?.(payload);
+  });
+  source.addEventListener('stream_error', (event) => {
+    const payload = parseSsePayload<LogStreamErrorEvent>(event);
+    handlers.onError?.(payload ?? new Error('日志流异常'));
+  });
+  source.addEventListener('end', (event) => {
+    const payload = parseSsePayload<LogStreamEnd>(event);
+    if (payload) handlers.onEnd?.(payload);
+  });
+  source.onerror = (event: Event) => handlers.onError?.(event);
+  return source;
 }
 
 /* ------------------------------------------------------------------ */

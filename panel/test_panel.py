@@ -2355,3 +2355,249 @@ class TestDiagnosticsHttp(HttpBase):
         self.assertIn("Full thread dump", text)
         code, _ = self.get("/api/diagnostics/nope-1-1")
         self.assertEqual(code, 404)
+
+class TestLiveLogs(Base):
+    """实时日志：配置解析、历史列举、读取与检索（纯函数 + local 链路）。"""
+
+    def make_project(self, **overrides):
+        data = {
+            "id": "statistics-server",
+            "transport": "local",
+            "remote_root": "/opt/apps/statistics-server",
+            "log_sources": [
+                {"id": "info", "name": "info 日志",
+                 "path": "{root}/logs/{id}-info.log",
+                 "history_dir": "{root}/logs/info",
+                 "history_glob": "{id}-info-*.log"},
+                {"id": "error", "name": "error 日志",
+                 "path": "{root}/logs/{id}-error.log",
+                 "history_dir": "{root}/logs/error",
+                 "history_glob": "{id}-error-*.log"},
+            ],
+        }
+        data.update(overrides)
+        return data
+
+    def test_default_sources_follow_project_id(self):
+        p = {"id": "statistics-server", "remote_root": "/opt/apps/statistics-server"}
+        configs = panel.log_source_configs(p)
+        self.assertEqual([c["id"] for c in configs], ["info", "error"])
+        self.assertEqual(configs[0]["path"],
+                         "/opt/apps/statistics-server/logs/statistics-server-info.log")
+        self.assertEqual(configs[0]["history_dir"],
+                         "/opt/apps/statistics-server/logs/info")
+        self.assertEqual(configs[0]["history_glob"], "statistics-server-info-*.log")
+
+    def test_explicit_sources_expand_placeholders(self):
+        p = self.make_project(id="order-service", remote_root="/srv/order")
+        configs = panel.log_source_configs(p)
+        self.assertEqual(configs[0]["path"], "/srv/order/logs/order-service-info.log")
+        self.assertEqual(configs[0]["history_glob"], "order-service-info-*.log")
+        self.assertEqual(configs[1]["history_dir"], "/srv/order/logs/error")
+
+    def test_explicit_empty_list_means_no_sources(self):
+        p = {"id": "demo", "remote_root": "/opt/apps/demo", "log_sources": []}
+        self.assertEqual(panel.log_source_configs(p), [])
+        with self.assertRaises(ValueError):
+            panel.find_current_source(p)
+
+    def test_history_listing_groups_and_filters(self):
+        p = self.make_project()
+        listing = (
+            "statistics-server-info-2026-12-10.0.log\t300\t120\n"
+            "statistics-server-info-2026-12-09.0.log\t200\t110\n"
+            "other-info-2026-12-10.0.log\t300\t100\n"
+            "statistics-server-info.log\t400\t90\n"
+            "..\t300\t1\n"
+        )
+        catalog = panel.log_catalog_of(p, {"info": listing}, {})
+        self.assertEqual([h["name"] for h in catalog["history"]], [
+            "statistics-server-info-2026-12-10.0.log",
+            "statistics-server-info-2026-12-09.0.log",
+        ])
+        self.assertTrue(all(h["source"] == "info" for h in catalog["history"]))
+        self.assertIn("info@hist-statistics-server-info-2026-12-10-0-log",
+                      [h["id"] for h in catalog["history"]])
+
+    def test_history_is_capped_per_source(self):
+        p = self.make_project()
+        p["log_sources"][0]["max_history_files"] = 1
+        listing = (
+            "statistics-server-info-2026-12-10.0.log\t300\t1\n"
+            "statistics-server-info-2026-12-09.0.log\t200\t1\n"
+        )
+        catalog = panel.log_catalog_of(p, {"info": listing}, {})
+        self.assertEqual(len(catalog["history"]), 1)
+        self.assertEqual(catalog["history"][0]["name"],
+                         "statistics-server-info-2026-12-10.0.log")
+
+    def test_parse_listings_keeps_per_source_errors(self):
+        listings, errors = panel._parse_listings(
+            "@@DIR info\n@@ERR 日志目录不存在：/x\n@@DIR error\nB\t1\t2\n")
+        self.assertEqual(errors["info"], "日志目录不存在：/x")
+        self.assertIn("B", listings["error"])
+        self.assertEqual(listings.get("info"), "")
+
+    def test_validation_rejects_bad_config(self):
+        with self.assertRaises(ValueError):
+            panel.validate_log_sources({"id": "demo", "log_sources": [{"path": "relative.log"}]})
+        with self.assertRaises(ValueError):
+            panel.validate_log_sources({"id": "demo", "log_sources": [
+                {"id": "info", "path": "/a"}, {"id": "info", "path": "/b"}]})
+        with self.assertRaises(ValueError):
+            panel.validate_log_sources({"id": "demo", "log_sources": [
+                {"id": "info", "path": "/a", "encoding": "no-such-encoding"}]})
+        self.assertTrue(panel.validate_log_sources({"id": "demo"}))
+        self.assertTrue(panel.validate_log_sources({"id": "demo", "log_sources": []}))
+
+    def test_history_ids_stay_unique_for_long_names(self):
+        sid1 = panel._history_id("a" * 70 + "x.log")
+        sid2 = panel._history_id("a" * 70 + "y.log")
+        self.assertNotEqual(sid1, sid2)
+        self.assertTrue(sid1.startswith("hist-"))
+
+    def test_read_and_search_local_file(self):
+        if not panel.find_bash():
+            self.skipTest("需要 bash 测 local 链路")
+        root = os.path.join(self.tmp, "logs-demo")
+        os.makedirs(os.path.join(root, "logs", "info"))
+        log_path = os.path.join(root, "logs", "demo-info.log")
+        with open(log_path, "w", encoding="utf-8", newline="\n") as f:
+            for i in range(1, 6):
+                f.write("2026-12-11 10:00:0%d INFO line %d\n" % (i, i))
+                if i == 3:
+                    f.write("2026-12-11 10:00:0%d ERROR boom\n" % i)
+        with open(os.path.join(root, "logs", "info", "demo-info-2026-12-10.0.log"),
+                  "w", encoding="utf-8", newline="\n") as f:
+            f.write("old error\n")
+        p = {"id": "demo", "transport": "local", "remote_root": to_posix(root),
+             "log_sources": [{"id": "info", "path": "{root}/logs/{id}-info.log",
+                              "history_dir": "{root}/logs/info",
+                              "history_glob": "{id}-info-*.log"}]}
+        catalog = panel.list_log_catalog(p, "localhost")
+        self.assertEqual(len(catalog["current"]), 1)
+        self.assertEqual(len(catalog["history"]), 1)
+        read = panel.read_log_tail(p, "localhost", catalog["current"][0], 3)
+        self.assertEqual(read["lines"][-1], "2026-12-11 10:00:05 INFO line 5")
+        self.assertTrue(read["truncated"])
+        found = panel.search_project_log(p, "localhost", catalog["current"][0], "ERROR",
+                                         before=1, after=1)
+        self.assertEqual(found["matched"], 1)
+        self.assertEqual(found["items"][0]["line"], 4)
+        self.assertEqual(found["items"][0]["before"], ["2026-12-11 10:00:03 INFO line 3"])
+        self.assertEqual(found["items"][0]["after"], ["2026-12-11 10:00:04 INFO line 4"])
+
+
+class TestLiveLogsHttp(HttpBase):
+    """实时日志 HTTP 接口：sources / read / search / stream。"""
+
+    def setUp(self):
+        super().setUp()
+        self.log_root = os.path.join(self.tmp, "logs-http")
+        os.makedirs(os.path.join(self.log_root, "logs", "info"), exist_ok=True)
+        self.log_file = os.path.join(self.log_root, "logs", "demo-info.log")
+        with open(self.log_file, "w", encoding="utf-8", newline="\n") as f:
+            f.write("2026-12-11 10:00:00 INFO one\n")
+            f.write("2026-12-11 10:00:01 ERROR boom\n")
+        with open(os.path.join(self.log_root, "logs", "info", "demo-info-2026-12-10.0.log"),
+                  "w", encoding="utf-8", newline="\n") as f:
+            f.write("old error\n")
+        payload = {
+            "id": "demo", "name": "演示", "transport": "local",
+            "workdir": self.proj_dir, "build_cmd": "", "artifact": "target/demo.jar",
+            "hosts": ["localhost"], "remote_root": to_posix(self.log_root),
+            "log_sources": [{
+                "id": "info", "name": "info 日志",
+                "path": "{root}/logs/{id}-info.log",
+                "history_dir": "{root}/logs/info",
+                "history_glob": "{id}-info-*.log",
+            }],
+        }
+        code, body = self.post("/api/projects", payload)
+        self.assertEqual(code, 200, body)
+
+    def test_sources_list_current_and_history(self):
+        code, body = self.get("/api/projects/demo/log/sources")
+        self.assertEqual(code, 200)
+        data = json.loads(body)
+        self.assertEqual([item["id"] for item in data["current"]], ["info"])
+        self.assertEqual(len(data["history"]), 1)
+        self.assertEqual(data["history"][0]["source"], "info")
+        self.assertEqual(data["errors"], [])
+
+    def test_read_and_search(self):
+        code, body = self.get("/api/projects/demo/log/read?source=info&tail=1")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(json.loads(body)["lines"], ["2026-12-11 10:00:01 ERROR boom"])
+
+        code, body = self.get("/api/projects/demo/log/search?source=info&q=ERROR&before=1&after=1")
+        self.assertEqual(code, 200, body)
+        data = json.loads(body)
+        self.assertEqual(data["matched"], 1)
+        self.assertEqual(data["items"][0]["line"], 2)
+        self.assertEqual(data["items"][0]["before"], ["2026-12-11 10:00:00 INFO one"])
+
+    def test_history_can_be_read_but_not_streamed(self):
+        code, body = self.get("/api/projects/demo/log/sources")
+        history_id = json.loads(body)["history"][0]["id"]
+        code, body = self.get("/api/projects/demo/log/read?source=%s" % history_id)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(json.loads(body)["lines"], ["old error"])
+        code, body = self.get("/api/projects/demo/log/stream?source=%s" % history_id)
+        self.assertEqual(code, 400, body)
+
+    def test_stream_hello_and_line(self):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/api/projects/demo/log/stream?source=info&tail=2")
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertIn("text/event-stream", response.getheader("Content-Type", ""))
+        chunks = []
+        try:
+            for _ in range(40):
+                line = response.fp.readline().decode("utf-8", "replace")
+                if not line:
+                    break
+                chunks.append(line)
+                if "boom" in line:
+                    break
+        finally:
+            response.close()
+            conn.close()
+        text = "".join(chunks)
+        self.assertIn("event: hello", text)
+        self.assertIn("data:", text)
+        self.assertIn("boom", text)
+
+    def test_stream_limit_returns_429(self):
+        with panel.LOG_STREAM_LOCK:
+            panel.LOG_STREAMS["held|host|src"] = panel.log_cfg()["max_streams"]
+        try:
+            code, body = self.get("/api/projects/demo/log/stream")
+            self.assertEqual(code, 429, body)
+        finally:
+            with panel.LOG_STREAM_LOCK:
+                panel.LOG_STREAMS.clear()
+
+    def test_invalid_regex_reports_error(self):
+        code, text = self.get("/api/projects/demo/log/search?source=info&q=%5B&mode=regex")
+        self.assertEqual(code, 400, text)
+        self.assertIn("grep", text.lower())
+
+    def test_unknown_project_404(self):
+        code, _ = self.get("/api/projects/nope/log/sources")
+        self.assertEqual(code, 404)
+        code, _ = self.get("/api/projects/nope/log/read?source=info")
+        self.assertEqual(code, 404)
+
+    def test_relative_log_path_rejected_on_save(self):
+        payload = {
+            "id": "demo", "name": "演示", "transport": "local",
+            "workdir": self.proj_dir, "artifact": "target/demo.jar",
+            "hosts": ["localhost"], "remote_root": "/tmp/x",
+            "log_sources": [{"id": "info", "path": "relative.log"}],
+        }
+        code, body = self.post("/api/projects", payload)
+        self.assertEqual(code, 400, body)
+        self.assertIn("绝对路径", body.get("error", ""))
