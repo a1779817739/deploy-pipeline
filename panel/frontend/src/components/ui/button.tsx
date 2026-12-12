@@ -20,6 +20,7 @@ export const buttonVariants = cva(
           "bg-destructive text-destructive-foreground shadow-xs hover:bg-destructive/90 focus-visible:ring-destructive/40",
       },
       size: {
+        xs: "h-7 rounded-lg px-2.5 text-[11px] gap-1.5 [&_svg]:size-3.5",
         sm: "h-8 rounded-lg px-3 text-xs",
         default: "h-9 px-4 py-2",
         icon: "size-9 p-0",

@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState, type DragEvent } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useState, type DragEvent } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   Boxes,
-  ChevronRight,
   CircleAlert,
   CircleCheck,
   CircleDashed,
@@ -20,6 +21,7 @@ import {
   Play,
   Plus,
   PowerOff,
+  ScrollText,
   Search,
   Server,
   Settings2,
@@ -39,7 +41,6 @@ import {
 import { Input } from '@/components/ui';
 import { usePanel } from '@/components/panel-provider';
 import { useAppUI } from '@/components/app-ui';
-import { DiagnoseDialog } from '@/components/dialogs/diagnose-dialog';
 import { STATUS_FILTERS, STORAGE_KEYS } from '@/lib/constants';
 import { formatRelativeTime } from '@/lib/format';
 import type { HealthState, Project, ProjectHealth, ProjectStatus, StatusFilter, ViewMode } from '@/lib/types';
@@ -152,13 +153,11 @@ async function copyText(value: string) {
 function ProjectMenu({
   project,
   busy,
-  onDiagnose,
 }: {
   project: Project;
   busy: boolean;
-  onDiagnose: (project: Project) => void;
 }) {
-  const { runProjectAction, removeProject, refreshHealth } = usePanel();
+  const { runProjectAction, removeProject, refreshHealth, moveProject } = usePanel();
   const { openProject, openHistory } = useAppUI();
   return (
     <DropdownMenu>
@@ -189,9 +188,6 @@ function ProjectMenu({
         >
           <HeartPulse className="size-4" /> {project.health_enabled === false ? '健康检查已关闭' : '检查健康'}
         </DropdownMenuItem>
-        <DropdownMenuItem disabled={busy} onSelect={() => onDiagnose(project)}>
-          <Activity className="size-4" /> 性能诊断
-        </DropdownMenuItem>
         <DropdownMenuItem disabled={busy} onSelect={() => void runProjectAction(project, 'history')}>
           <Server className="size-4" /> 服务器备份
         </DropdownMenuItem>
@@ -200,6 +196,15 @@ function ProjectMenu({
         </DropdownMenuItem>
         <DropdownMenuItem disabled={busy} onSelect={() => void runProjectAction(project, 'restart')}>
           <Play className="size-4" /> 执行脚本
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        {/* 排序以前是操作行末尾一个孤零零的箭头，在 3 列布局下会被挤到第二行；
+            收进这里既省位置，也和「编辑/删除」归到同一组管理操作。 */}
+        <DropdownMenuItem onSelect={() => moveProject(project.id, -1)}>
+          <ArrowUp className="size-4" /> 上移项目
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => moveProject(project.id, 1)}>
+          <ArrowDown className="size-4" /> 下移项目
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={() => openProject(project)}>
@@ -220,21 +225,37 @@ function ProjectMenu({
   );
 }
 
+/**
+ * 「查看日志」和「性能诊断」是日常最常点的两个只读入口：以前一个藏在菜单里、
+ * 一个要先去日志页再自己选项目。现在都直接在项目上给按钮，跳转时带上项目与主机。
+ */
+function useProjectQuickActions(project: Project) {
+  const navigate = useNavigate();
+  const { openDiagnose } = useAppUI();
+  const openLogs = useCallback(() => {
+    const host = project.hosts?.[0] || '';
+    navigate(host
+      ? `/logs?project=${encodeURIComponent(project.id)}&host=${encodeURIComponent(host)}`
+      : `/logs?project=${encodeURIComponent(project.id)}`);
+  }, [navigate, project.id, project.hosts]);
+  const openDiagnosis = useCallback(() => openDiagnose(project), [openDiagnose, project]);
+  return { openLogs, openDiagnosis };
+}
+
 function ProjectCard({
   project,
   index,
   onDragStart,
   onDrop,
-  onDiagnose,
 }: {
   project: Project;
   index: number;
   onDragStart: (event: DragEvent<HTMLElement>, project: Project) => void;
   onDrop: (event: DragEvent<HTMLElement>, project: Project) => void;
-  onDiagnose: (project: Project) => void;
 }) {
-  const { statuses, health, jobs, historyCounts, runProjectAction, moveProject } = usePanel();
+  const { statuses, health, jobs, historyCounts, runProjectAction } = usePanel();
   const { openProject, openHistory, openRollback } = useAppUI();
+  const { openLogs, openDiagnosis } = useProjectQuickActions(project);
   const status = statuses[project.id];
   const projectHealth = health[project.id];
   const job = jobs[project.id];
@@ -286,7 +307,7 @@ function ProjectCard({
           >
             <GripVertical className="size-4" />
           </button>
-          <ProjectMenu project={project} busy={!!busy} onDiagnose={onDiagnose} />
+          <ProjectMenu project={project} busy={!!busy} />
         </div>
       </div>
 
@@ -335,24 +356,26 @@ function ProjectCard({
         </div>
       )}
 
-      <div className="mt-auto flex items-center gap-2 pt-5">
-        <Button size="sm" disabled={!!busy} onClick={() => void runProjectAction(project, 'deploy')} className="flex-1">
+      {/*
+        操作区分两组，视觉上才有主次：
+          左组「部署动作」：发布是实心主按钮，演练 / 回滚是同款细边框，统一等高；
+          右组「查看动作」：查看日志 / 性能诊断用无边框轻样式，弱化但不抢主操作。
+        两组之间一条细竖线分隔，窄屏时线与整组自动换行。
+      */}
+      <div className="mt-auto flex flex-wrap items-center gap-1.5 pt-5">
+        <Button size="sm" disabled={!!busy} className="gap-1.5" onClick={() => void runProjectAction(project, 'deploy')}>
           {busy ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
           {busy ? '发布中' : '发布'}
         </Button>
-        <Button variant="outline" size="sm" disabled={!!busy} onClick={() => void runProjectAction(project, 'dryrun')}>演练</Button>
-        <Button variant="ghost" size="sm" disabled={!!busy} onClick={() => openRollback(project)}>回滚</Button>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="icon" className="size-8" aria-label="移动项目">
-              <ChevronRight className="size-4" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem onSelect={() => moveProject(project.id, -1)}>上移项目</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => moveProject(project.id, 1)}>下移项目</DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <Button variant="outline" size="sm" className="bg-card" disabled={!!busy} onClick={() => void runProjectAction(project, 'dryrun')}>演练</Button>
+        <Button variant="outline" size="sm" className="bg-card" disabled={!!busy} onClick={() => openRollback(project)}>回滚</Button>
+        <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:block" aria-hidden="true" />
+        <Button variant="ghost" size="sm" className="gap-1.5 text-muted-foreground hover:text-foreground" onClick={openLogs} title="打开该项目的实时 / 历史日志">
+          <ScrollText className="size-3.5" /> 日志
+        </Button>
+        <Button variant="ghost" size="sm" className="gap-1.5 text-muted-foreground hover:text-foreground" onClick={openDiagnosis} title="采集内存 / GC / 线程栈并给出诊断">
+          <Activity className="size-3.5" /> 诊断
+        </Button>
       </div>
       <span className="sr-only">第 {index + 1} 个项目</span>
     </article>
@@ -361,13 +384,12 @@ function ProjectCard({
 
 function ProjectListRow({
   project,
-  onDiagnose,
 }: {
   project: Project;
-  onDiagnose: (project: Project) => void;
 }) {
-  const { statuses, health, jobs, historyCounts, runProjectAction, moveProject } = usePanel();
+  const { statuses, health, jobs, historyCounts, runProjectAction } = usePanel();
   const { openProject, openHistory, openRollback } = useAppUI();
+  const { openLogs, openDiagnosis } = useProjectQuickActions(project);
   const status = statuses[project.id];
   const projectHealth = health[project.id];
   const job = jobs[project.id];
@@ -394,18 +416,14 @@ function ProjectListRow({
         <StatusBadge meta={meta} />
         <HealthBadge health={projectHealth} />
       </div>
-      <div className="flex items-center gap-1 md:justify-end">
-        <Button size="sm" disabled={!!busy} onClick={() => void runProjectAction(project, 'deploy')}>{busy ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}发布</Button>
-        <Button variant="ghost" size="sm" disabled={!!busy} onClick={() => openRollback(project)}>回滚</Button>
+      <div className="flex flex-wrap items-center gap-1.5 md:justify-end">
+        <Button size="sm" className="gap-1.5" disabled={!!busy} onClick={() => void runProjectAction(project, 'deploy')}>{busy ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}发布</Button>
+        <Button variant="outline" size="sm" className="bg-card" disabled={!!busy} onClick={() => openRollback(project)}>回滚</Button>
+        <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:block" aria-hidden="true" />
+        <Button variant="ghost" size="sm" className="gap-1.5 text-muted-foreground hover:text-foreground" onClick={openLogs} title="查看该项目的实时 / 历史日志"><ScrollText className="size-3.5" />日志</Button>
+        <Button variant="ghost" size="sm" className="gap-1.5 text-muted-foreground hover:text-foreground" onClick={openDiagnosis} title="采集内存 / GC / 线程栈并给出诊断"><Activity className="size-3.5" />诊断</Button>
         <Button variant="ghost" size="icon" className="size-8" onClick={() => openProject(project)} aria-label="编辑项目"><Settings2 className="size-4" /></Button>
-        <ProjectMenu project={project} busy={!!busy} onDiagnose={onDiagnose} />
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="size-8" aria-label="移动项目"><GripVertical className="size-4" /></Button></DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
-            <DropdownMenuItem onSelect={() => moveProject(project.id, -1)}>上移项目</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => moveProject(project.id, 1)}>下移项目</DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <ProjectMenu project={project} busy={!!busy} />
       </div>
     </div>
   );
@@ -429,7 +447,6 @@ export function ProjectsPage() {
   const { openProject } = useAppUI();
   const [searchParams, setSearchParams] = useSearchParams();
   const [query, setQuery] = useState('');
-  const [diagProject, setDiagProject] = useState<Project | null>(null);
   const [view, setView] = useState<ViewMode>(() => {
     const requested = searchParams.get('view');
     if (requested === 'list' || requested === 'grid' || requested === 'masonry') return requested;
@@ -604,22 +621,17 @@ export function ProjectsPage() {
         </div>
       ) : view === 'grid' ? (
         <div className="grid gap-4 md:grid-cols-2 2xl:grid-cols-3">
-          {filtered.map((project, index) => <ProjectCard key={project.id} project={project} index={index} onDragStart={dragStart} onDrop={drop} onDiagnose={setDiagProject} />)}
+          {filtered.map((project, index) => <ProjectCard key={project.id} project={project} index={index} onDragStart={dragStart} onDrop={drop} />)}
         </div>
       ) : (
         <div className="overflow-hidden rounded-xl border border-border bg-card shadow-card">
           <div className="hidden grid-cols-[minmax(180px,1.2fr)_minmax(160px,1fr)_110px_auto] gap-4 border-b border-border bg-muted/40 px-4 py-2.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground md:grid">
             <span>项目</span><span>当前版本</span><span>状态</span><span className="text-right">操作</span>
           </div>
-          {filtered.map((project) => <ProjectListRow key={project.id} project={project} onDiagnose={setDiagProject} />)}
+          {filtered.map((project) => <ProjectListRow key={project.id} project={project} />)}
         </div>
       ))}
 
-      <DiagnoseDialog
-        project={diagProject}
-        open={Boolean(diagProject)}
-        onOpenChange={(open) => { if (!open) setDiagProject(null); }}
-      />
     </div>
   );
 }

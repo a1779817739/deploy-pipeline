@@ -10,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ScrollText,
   Sun,
 } from 'lucide-react';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui';
@@ -30,7 +31,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const { projects, refreshAll, refreshing, runProjectAction } = usePanel();
-  const { openProject, openRollback } = useAppUI();
+  const { openProject, openRollback, openDiagnose } = useAppUI();
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
 
@@ -66,10 +67,27 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
         icon: <RefreshCw className="size-4" />,
         run: () => openRollback(project),
       },
+      {
+        id: `logs-${project.id}`,
+        label: `查看日志 · ${project.name || project.id}`,
+        group: '项目',
+        icon: <ScrollText className="size-4" />,
+        run: () => {
+          const host = project.hosts?.[0] || '';
+          navigate(host ? `/logs?project=${encodeURIComponent(project.id)}&host=${encodeURIComponent(host)}` : `/logs?project=${encodeURIComponent(project.id)}`);
+        },
+      },
+      {
+        id: `diagnose-${project.id}`,
+        label: `性能诊断 · ${project.name || project.id}`,
+        group: '项目',
+        icon: <Activity className="size-4" />,
+        run: () => openDiagnose(project),
+      },
     ]);
     const keyword = query.trim().toLowerCase();
     return [...commands, ...projectCommands].filter((item) => !keyword || `${item.label} ${item.group}`.toLowerCase().includes(keyword));
-  }, [projects, query, theme, refreshing, openProject, refreshAll, toggleTheme, navigate, runProjectAction, openRollback]);
+  }, [projects, query, theme, refreshing, openProject, refreshAll, toggleTheme, navigate, runProjectAction, openRollback, openDiagnose]);
 
   useEffect(() => setActiveIndex(0), [query]);
 

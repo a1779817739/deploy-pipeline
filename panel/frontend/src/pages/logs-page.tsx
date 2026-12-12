@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, FileText, RefreshCw, Terminal } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
 import { Badge, Button, Card, EmptyState, Input, Select, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui';
 import { usePanel } from '@/components/panel-provider';
 import { LogHistoryPanel } from '@/components/log-history-panel';
@@ -13,8 +14,15 @@ const EMPTY_SOURCES: LogSourcesResponse = { current: [], history: [], errors: []
 
 export function LogsPage() {
   const { projects, loading } = usePanel();
-  const [projectId, setProjectId] = useState('');
-  const [host, setHost] = useState('localhost');
+  const [searchParams, setSearchParams] = useSearchParams();
+  /**
+   * `?project=` / `?host=` 让「项目卡片 → 查看日志」直接定位到那个项目和那台主机；
+   * 用户在页面里改选择时写回 URL，刷新或分享链接都还原到同一处，不会悄悄丢掉选择。
+   */
+  const requestedProject = searchParams.get('project') || '';
+  const requestedHost = searchParams.get('host') || '';
+  const [projectId, setProjectId] = useState(requestedProject);
+  const [host, setHost] = useState(requestedHost || 'localhost');
   const [tab, setTab] = useState<'realtime' | 'history'>('realtime');
   const [sources, setSources] = useState<LogSourcesResponse>(EMPTY_SOURCES);
   const [sourcesLoading, setSourcesLoading] = useState(false);
@@ -31,21 +39,41 @@ export function LogsPage() {
     [hosts, host],
   );
 
-  // 首屏/项目删掉后，自动选一个可用项目
+  // 首屏/项目删掉后，自动选一个可用项目；URL 里指定了有效项目时以 URL 为准
   useEffect(() => {
     if (projects.length === 0) {
       if (projectId) setProjectId('');
       return;
     }
-    if (!projectId || !projects.some((item) => item.id === projectId)) {
-      setProjectId(projects[0].id);
+    const fromUrl = requestedProject && projects.some((item) => item.id === requestedProject) ? requestedProject : '';
+    if (fromUrl && fromUrl !== projectId) {
+      setProjectId(fromUrl);
+      if (requestedHost) setHost(requestedHost);
+      return;
     }
-  }, [projects, projectId]);
+    if (!projectId || !projects.some((item) => item.id === projectId)) {
+      setProjectId(fromUrl || projects[0].id);
+    }
+  }, [projects, projectId, requestedProject, requestedHost]);
+
+  // 选择变化写回 URL；用 replace 避免每次切换都塞一条历史记录
+  useEffect(() => {
+    if (!projectId) return;
+    const params = new URLSearchParams(searchParams);
+    const nextHost = hosts.includes(host) ? host : '';
+    if (params.get('project') === projectId && (params.get('host') || '') === nextHost) return;
+    params.set('project', projectId);
+    if (nextHost) params.set('host', nextHost);
+    else params.delete('host');
+    setSearchParams(params, { replace: true });
+  }, [projectId, host, hosts, searchParams, setSearchParams]);
 
   // 切项目时重置主机与日志源
   useEffect(() => {
     if (!project) return;
-    setHost(project.hosts?.[0] || 'localhost');
+    // URL 明确指定了本项目的主机就沿用，否则落到第一台
+    const fromUrl = requestedHost && (project.hosts || []).includes(requestedHost) ? requestedHost : '';
+    setHost(fromUrl || project.hosts?.[0] || 'localhost');
     setSourceId('');
     setTab('realtime');
     setSearchSource(null);
