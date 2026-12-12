@@ -1,6 +1,33 @@
 # 运维部署流水线（Web 面板 / CI / 本地 / 自建）
 
-一套可直接落地的部署工具集。仓库里有**两条部署路径**，先选一条再用：
+一套可直接落地的部署工具集。
+
+## 项目功能简介
+
+一句话：**把「改完代码 → 上线」这件事，从一串手工 SSH 命令收成一个网页按钮或一次 `git push`，
+并且失败能自己退回去。**
+
+| 功能 | 能做什么 |
+| --- | --- |
+| **Web 部署面板** | 一个网页管 N 个项目：一键发布 / 演练 / 仅打包 / 回滚 / 执行启动脚本 / 性能诊断，统一看板 + 实时日志。 |
+| **两条部署路径** | 面板路径（服务器零初始化，只做 `备份 → 解压 → 执行脚本`）与脚本路径（`releases/` + `current` 软链的原子切换 + systemd + 健康检查门禁）。 |
+| **一键发布** | 本地构建 → 打包 → 算 sha256 + 写 manifest → 上传 → 备份旧目录 → 解压 → 执行启动脚本，全流程带步骤日志，网页实时可见。 |
+| **失败自动回滚** | 启动脚本失败或健康检查不通过 → 自动换回 `bak/app/<时间戳>` 并重启，本次发布判定为失败；脚本路径则切回上一版软链。 |
+| **手动版本回滚** | 列出所有历史版本，回到任意一版；`current` 是软链，回滚只需改指向，秒级完成，不需重新构建或传输。 |
+| **多项目管理** | 每个项目独立配置构建命令、产物、目标主机（可多台）、目录结构、保留份数，互不干扰；同一项目一把作业锁，不会并发发布。 |
+| **三种启动方式** | 启动脚本（`program.sh start/stop`）、启动命令（`exec_start`）、外部 Tomcat（war 包 + `tc-restart.sh`）。 |
+| **四种健康检查** | `http` / `cmd` / `port` / `process`，Web 与非 Web 项目都能探；作为发布门禁，不通过即回滚。 |
+| **实时日志** | 每个项目自配日志源（当前文件 + 历史目录 + 通配），网页 `tail -F`、看轮转历史、按关键字检索，不用再 SSH 上去 `tail -f`。 |
+| **SSH 密钥库** | 登记一次多项目复用；面板可直接生成密钥对、显示公钥指纹、试连测试与引用统计；**只存路径不存私钥内容**。 |
+| **运行时诊断（JVM）** | 对运行中的 JVM 按需采集内存 / GC / CPU / 线程 / 系统指标，做线程栈分析、对象直方图与锁竞争分析，规则引擎给出结论，可选 LLM 解读。 |
+| **CI / 本地 / 自建触发** | GitHub Actions、GitLab CI、本机构建发布（`local/`）、自建裸仓库 `git push` 与 webhook / 轮询（`selfhost/`）——部署逻辑只有 `server/deploy.sh` 一套。 |
+| **数据安全与保留** | 部署包校验（拒绝 `../`、绝对路径、指向包外的软链），解压不带原属主；历史、日志、构建包按天自动清理并设份数下限。 |
+| **离线自测** | 全套端到端测试用假产物模拟服务器，覆盖打包、部署、失败回滚、手动回滚、保留策略、恶意包拒绝，**不需要真服务器**。 |
+| **零重依赖** | 后端只用 Python 标准库（无 `pip install`）；服务器只要 SSH、`bash`、`tar`、`mktemp`。 |
+
+**不适合的**：多机编排、数据库迁移、Docker 镜像化、全方位监控。详见文末「设计取舍」。
+
+仓库里有**两条部署路径**，先选一条再用：
 
 | 路径 | 入口 | 服务器上长什么样 | 适合 |
 | --- | --- | --- | --- |
@@ -202,7 +229,8 @@ tail -f /var/log/app-deploy.log
 面板支持对运行中的 JVM 做按需诊断：内存 / GC / CPU / 线程 / 系统指标、线程栈分析、
 对象直方图，以及可选的 LLM 解读。设计稿见
 [docs/runtime-diagnostics.md](docs/runtime-diagnostics.md)；**采集、解析、报告、API、保留、
-「性能诊断」弹窗、五标签报告页、AI 模型设置页和 AI 解读已实现**；heap dump、Actuator 数据源待接。
+「性能诊断」弹窗、五标签报告页、历史诊断（回看 / 过滤 / 与上次对比）、AI 模型设置页和
+AI 解读已实现**；heap dump、Actuator 数据源待接。
 LLM 默认需要 Key（侧边栏「AI 模型」页配置，落到 `panel/llm.key`），未配置时不会发送任何证据。
 
 ## 目录结构
@@ -241,7 +269,7 @@ deploy-pipeline/
 │   ├── projects.example.json      项目配置样例（多项目/多主机）
 │   ├── static/                    页面（无构建步骤，原生 JS）
 │   ├── data/                      本地运行数据（历史 + 产物包 + 诊断报告，已 gitignore）
-│   ├── test_panel.py              单元/接口测试（210 项）
+│   ├── test_panel.py              单元/接口测试（220 项）
 │   ├── test_diagnostics.py        运行时诊断解析测试（15 项）
 │   ├── test_llm.py                LLM 证据包 / 脱敏 / 输出解析（9 项）
 │   ├── test_simple_e2e.py         真跑发布链路的端到端测试（7 项）
@@ -278,7 +306,7 @@ python3 selfhost/test-webhook.py       # webhook 签名/配置 18 项
 python3 selfhost/test-webhook-e2e.py   # webhook 真实 HTTP 17 项
 
 # 面板（注意先 cd 进去：test_panel.py 直接 import 同目录的 panel.py）
-(cd panel && python3 -m unittest test_panel.py)       # 打包/配置/HTTP/历史/诊断接口 193 项
+(cd panel && python3 -m unittest test_panel.py)       # 打包/配置/HTTP/历史/诊断接口 220 项
 (cd panel && python3 -m unittest test_diagnostics.py) # 运行时诊断解析/报告 15 项
 (cd panel && python3 -m unittest test_llm.py)         # LLM 证据包/脱敏/解析 9 项
 (cd panel && python3 test_simple_e2e.py)              # 端到端真跑发布链路 7 项

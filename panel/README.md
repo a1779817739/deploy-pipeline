@@ -503,9 +503,9 @@ panel/data/logs/
 线程栈分析和对象直方图。设计稿见
 [../docs/runtime-diagnostics.md](../docs/runtime-diagnostics.md)。
 
-**当前状态：P0 后端 + P1 前端 + AI 解读已完成**（采集脚本、解析、报告、接口、保留、
-「性能诊断」弹窗、五标签报告页和 AI 解读）；heap dump、Actuator 数据源还没接。
-下面的接口也可以直接用 curl 调。
+**当前状态：P0 后端 + P1 前端 + AI 解读 + 历史回看已完成**（采集脚本、解析、报告、接口、保留、
+「性能诊断」弹窗、五标签报告页、AI 解读，以及弹窗内的**历史诊断**列表和**与上次对比**）；
+heap dump、Actuator 数据源还没接。下面的接口也可以直接用 curl 调。
 
 ```bash
 # 启动一次诊断（宿主项目中需要配好 diag_pid_file / diag_match）
@@ -517,10 +517,20 @@ curl -s -X POST http://127.0.0.1:8770/api/projects/order-service/action/diag \
 # 运行中返回 partial=true；结束后返回完整报告
 curl -s http://127.0.0.1:8770/api/diagnostics/order-service-...-3
 
-# 最近诊断列表 / 原始线程栈
-curl -s 'http://127.0.0.1:8770/api/projects/order-service/diagnostics?limit=10'
+# 历史列表：分页 + 按级别/主机过滤 + 关键字搜索（返回 total）
+curl -s 'http://127.0.0.1:8770/api/projects/order-service/diagnostics?limit=20&offset=0&severity=warning'
+# 与历史报告对比：base 省略时自动取同项目同主机更早的一份
+curl -s 'http://127.0.0.1:8770/api/diagnostics/order-service-...-3/compare'
+# 原始线程栈
 curl -s 'http://127.0.0.1:8770/api/diagnostics/order-service-...-3/raw?kind=stack'
 ```
+
+**看历史**：项目卡片 `⋯` → **性能诊断** → 弹窗标题栏右上角 **历史**（或参数页底部「历史诊断」）。
+历史报告**只读回看**（不会重新采集），点开后可以看结论、原始指标，也能和更早的一份做「与上次对比」。
+报告按保留策略存放（每项目最近 20 份 + `retention.days` 天），被清理后列表里就不再出现。
+
+> 面板是常驻网页，重新构建前端后**已打开的标签页仍跑旧 JS**，会看不到新功能；刷新一次即可。
+> 新版前端会自动检测到 bundle 变化并提示「面板已更新，请刷新」。
 
 **AI 解读（可选）**：
 
@@ -620,9 +630,21 @@ panel/data/diag/<作业 id>/
 
 | 你填 | 面板自动得出 |
 | --- | --- |
-| `tomcat_home` | `tomcat_webapps` = `<home>/webapps`<br>`remote_root` = `<home>/deploy`<br>`exec_cwd` = `<home>`<br>`exec_start` = `sh {root}/bin/tc-restart.sh` |
+| `tomcat_home` | `tomcat_webapps` = `<home>/webapps`<br>`remote_root` = `<home>`（Tomcat 根目录本身，**不再套 `deploy/`**）<br>`exec_cwd` = `<home>`<br>`exec_start` = `sh {root}/bin/tc-restart.sh` |
 | `artifact: target` | 自动挑 `target/` 里**最新的 .war**（忽略 `-sources`） |
 | `deploy_as` 留空 | 默认 `ROOT.war` |
+
+产物与元数据直接落在 Tomcat 根目录下：
+
+```
+<home>/app/           当前版本产物（含 .deploy-manifest.json）
+<home>/bak/app|war/   产物备份 / war 备份
+<home>/bin/           tc-restart.sh
+<home>/temp/          上传的包、重启日志
+```
+
+> 老配置里的 `<home>/deploy` 已经是默认值的另一层写法：打开项目保存一次就会变回 `<home>`，
+> 服务器上旧的 `<home>/deploy/{app,bak,bin}` 需要手工搬到 `<home>/`（先备份）。
 
 **产物路径三种写法：**
 
@@ -697,7 +719,7 @@ pnpm build        # 构建到 ../static/，后端可直接 serve
 
 ```bash
 cd deploy-pipeline/panel
-python -m unittest test_panel.py        # 210 项：打包/摘要/版本号时区/作业日志/记录保留/Tomcat/配置/HTTP/密钥库/健康检查/诊断接口/日志查看
+python -m unittest test_panel.py        # 220 项：打包/摘要/版本号时区/作业日志/记录保留/Tomcat/配置/HTTP/密钥库/健康检查/诊断接口/日志查看
 python -m unittest test_diagnostics.py  # 15 项：jstat/heap_info/线程栈/直方图/报告/规则
 python -m unittest test_llm.py          # 9 项：证据包/脱敏/模型输出解析/自动重试
 python test_simple_e2e.py             # 7 项：真跑发布/备份/失败还原/演练/保留策略/回滚/不越界
