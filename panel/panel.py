@@ -3046,13 +3046,34 @@ fi
 
 # 2) 还原 war 到 webapps
 # 备份目录里可能只有 .dup_of 引用（内容相同时不重复存 120M），要跟着指针找真身。
+# 指针可能是绝对路径（老面板写的），也可能只有文件名（相对同名备份目录）；
+# 绝对路径在部署目录搬家后会失效，所以最后再退回「按 sha256 在 bak/war 里找」。
 if [ -n "$WEBAPPS" ] && [ -d "$WEBAPPS" ] && [ -d "$WAR_BAK" ]; then
   SRC_WAR_DIR="$WAR_BAK"
   if [ -f "$WAR_BAK/.dup_of" ]; then
     REAL="$(cat "$WAR_BAK/.dup_of" 2>/dev/null)"
-    if [ -n "$REAL" ] && [ -d "$(dirname "$REAL")" ]; then
-      SRC_WAR_DIR="$(dirname "$REAL")"
+    case "$REAL" in
+      /*) CAND="$REAL" ;;
+      "") CAND="" ;;
+      *)  CAND="$ROOT/bak/war/$TS/$REAL" ;;
+    esac
+    if [ -n "$CAND" ] && [ -f "$CAND" ]; then
+      SRC_WAR_DIR="$(dirname "$CAND")"
       echo "  war 备份是引用，真身：$SRC_WAR_DIR"
+    else
+      WANT="$(basename "$REAL" 2>/dev/null)"
+      FOUND=""
+      if [ -n "$WANT" ]; then
+        for f in "$ROOT"/bak/war/*/"$WANT"; do
+          [ -f "$f" ] && { FOUND="$f"; break; }
+        done
+      fi
+      if [ -n "$FOUND" ]; then
+        SRC_WAR_DIR="$(dirname "$FOUND")"
+        echo "  ! .dup_of 指向的目标已不存在，回退到同名备份：$FOUND"
+      else
+        echo "  ! .dup_of 指向的目标已不存在，且在 bak/war 里找不到同名 war"
+      fi
     fi
   fi
   restored=0
@@ -3290,7 +3311,8 @@ WEBAPPS="%s"
 
 # ---- 1. 备份 webapps 里现有的 war（回滚要靠它）----
 # 放在 bak/war/ 下，与面板产物备份 bak/app/ 分开，避免混在一起。
-# 去重：同样的内容已经备份过就不再存一份。
+# 去重按内容哈希匹配，不拼路径：同一个文件可能因为部署目录搬过家（例如
+# <home>/deploy/bak/war -> <home>/bak/war）而对不上原来的绝对路径。
 BAKDIR="$ROOT/bak/war"
 TS="$(date +%%Y%%m%%d-%%H%%M%%S)"
 WAR_BAK="$BAKDIR/$TS"
@@ -3298,21 +3320,20 @@ mkdir -p "$BAKDIR"
 if [ -f "$WEBAPPS/$DEPLOY_AS" ]; then
   NEW_SUM="$(sha256sum "$WEBAPPS/$DEPLOY_AS" | cut -d' ' -f1)"
   DUP=""
-  for d in "$BAKDIR"/*/; do
-    [ -d "$d" ] || continue
-    for f in "$d"*.war; do
-      [ -f "$f" ] || continue
-      if [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$NEW_SUM" ]; then
-        DUP="$f"
-        break 2
-      fi
-    done
+  for f in "$BAKDIR"/*/*.war; do
+    [ -f "$f" ] || continue
+    if [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$NEW_SUM" ]; then
+      DUP="$f"
+      break
+    fi
   done
   if [ -n "$DUP" ]; then
     # 内容相同：不重复存 120M，但**必须**在新时间戳下留一个指针，
     # 否则回滚时按时间戳配对会找不到 war（bak/app 有、bak/war 没有）。
+    # 指针只写文件名（同一 ts 目录下它自己那份），不写绝对路径：
+    # 绝对路径在部署目录搬家（<home>/deploy/bak/war -> <home>/bak/war）后会失效。
     mkdir -p "$WAR_BAK"
-    printf '%%s\\n' "$DUP" > "$WAR_BAK/.dup_of"
+    printf '%%s\\n' "$(basename "$DUP")" > "$WAR_BAK/.dup_of"
     echo "    现有 war 与历史备份内容相同，跳过重复备份（$DUP）"
     echo "    已在 bak/war/$TS 建立指向该备份的引用"
   else
@@ -3342,16 +3363,17 @@ echo "    war 已更新：$WEBAPPS/$DEPLOY_AS"
 # ---- 4. 只保留最近 N 个 war 备份（只看 bak/war/）----
 KEEP="%s"
 if [ "$KEEP" -ge 0 ] 2>/dev/null; then
-  # 统计还有多少引用指向每个备份；被引用的那份不能删，否则指针会断
+  # 统计还有多少引用指向每个备份；被引用的那份不能删，否则指针会断。
+  # .dup_of 现在只存文件名，所以按「目标目录里有没有同名 war」判断。
   ls -1dt "$BAKDIR"/* 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r d; do
     [ -n "$d" ] || continue
-    # 若有别的目录 .dup_of 指向它，保留
     REFD=0
     for ref in "$BAKDIR"/*/.dup_of; do
       [ -f "$ref" ] || continue
-      case "$(cat "$ref" 2>/dev/null)" in
-        "$d"/*) REFD=1; break ;;
-      esac
+      PTR="$(basename "$(cat "$ref" 2>/dev/null)")"
+      [ -n "$PTR" ] || continue
+      case "$ref" in "$d"/*) continue ;; esac
+      if [ -f "$d/$PTR" ]; then REFD=1; break; fi
     done
     if [ "$REFD" -eq 1 ]; then
       echo "    保留被引用的备份：$(basename "$d")"
@@ -3656,8 +3678,17 @@ if [ -n "$PIDFILE" ] && [ -f "$PIDFILE" ]; then
   PID_SOURCE="pid_file"
 fi
 if [ -z "$PIDS" ] && [ -n "$TOMCAT" ]; then
-  PIDS="$(ps -eo pid=,args= 2>/dev/null | grep -F -- "-Dcatalina.base=$TOMCAT" \
+  # Tomcat 的 java 命令行很长，-Dcatalina.base= 通常排在长 classpath 之后。
+  # ps 默认按终端宽度截断参数（无 tty 时按 80 列），会把末尾的 -Dcatalina.base= 截掉，
+  # 于是 grep 不到、误报"找不到 Java 进程"。-ww 关闭截断；下方只保留 exe 指向 java
+  # 的候选，顺带滤掉 grep 自己的进程。
+  PIDS="$(ps -ww -eo pid=,args= 2>/dev/null | grep -F -- "-Dcatalina.base=$TOMCAT" \
           | awk '{print $1}')"
+  if [ -z "$PIDS" ]; then
+    # 个别启动脚本只带 -Dcatalina.home=（CATALINA_BASE 默认等于 home）
+    PIDS="$(ps -ww -eo pid=,args= 2>/dev/null | grep -F -- "-Dcatalina.home=$TOMCAT" \
+            | awk '{print $1}')"
+  fi
   PID_SOURCE="tomcat"
 fi
 if [ -z "$PIDS" ] && [ -n "$MATCH" ]; then
@@ -3676,7 +3707,11 @@ for candidate in $PIDS; do
 done
 PIDS="$VALID_PIDS"
 if [ -z "$PIDS" ]; then
-  echo "@@ERROR pid_not_found 找不到匹配的 Java 进程（检查 diag_pid_file / diag_match）"
+  if [ -n "$TOMCAT" ]; then
+    echo "@@ERROR pid_not_found 找不到匹配的 Java 进程：Tomcat 实例 $TOMCAT 可能没在运行，或在用自定义 CATALINA_BASE；可配置 diag_pid_file 指向该实例的 pid 文件"
+  else
+    echo "@@ERROR pid_not_found 找不到匹配的 Java 进程（检查 diag_pid_file / diag_match）"
+  fi
   echo "@@END"
   exit 0
 fi

@@ -293,6 +293,18 @@ class TestTomcat(Base):
         text = panel.render_tomcat_hook(p)
         self.assertIn('for cand in "${DEPLOY_AS%.war}" "${WAR_NAME%.war}"', text)
 
+    def test_hook_dup_pointer_is_relative(self):
+        """去重指针只写文件名：部署目录搬家（<home>/deploy -> <home>）后绝对路径会失效。"""
+        text = panel.render_tomcat_hook(self.tomcat_project())
+        self.assertIn('printf \'%s\\n\' "$(basename "$DUP")" > "$WAR_BAK/.dup_of"', text)
+        # 去重扫描用哈希比对，不依赖 bak/war 下的绝对路径
+        self.assertIn('for f in "$BAKDIR"/*/*.war; do', text)
+
+    def test_rollback_tolerates_stale_dup_pointer(self):
+        """回滚脚本对老面板写下的绝对路径指针要能兜住（找不到就退回同名备份）。"""
+        self.assertIn(".dup_of", panel.REMOTE_ROLLBACK)
+        self.assertIn("回退到同名备份", panel.REMOTE_ROLLBACK)
+
     def test_validate_deploy_as_must_end_with_war(self):
         p = self.tomcat_project(deploy_as="ROOT")
         with self.assertRaises(ValueError):
