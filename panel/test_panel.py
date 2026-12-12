@@ -2100,6 +2100,18 @@ class TestDiagnosticsStore(Base):
         with self.assertRaises(ValueError):
             panel.validate_diag_opts(p, {"host": "10.0.0.9"})
 
+    def test_remote_diag_tomcat_pid_uses_wide_ps(self):
+        """Tomcat 的 java 命令行很长，PID 发现必须用 ps -ww 避免把 -Dcatalina.base= 截掉。"""
+        script = panel.REMOTE_DIAG
+        self.assertIn("ps -ww -eo pid=,args=", script)
+        # 保留精确的 -F 全路径匹配，并兼容只有 catalina.home 的启动方式
+        self.assertIn('-Dcatalina.base=$TOMCAT', script)
+        self.assertIn('-Dcatalina.home=$TOMCAT', script)
+        # 不能再退回会按终端宽度截断的写法
+        self.assertNotIn("ps -eo pid=,args=", script)
+        # PID 必须仍按 exe 指向 java 来校验（顺带过滤 grep 自身）
+        self.assertIn('/proc/$candidate/exe', script)
+
     def test_save_read_list_raw(self):
         job = self.make_job("demo-1-1")
         report = self.make_report(job, findings=[
@@ -2113,11 +2125,82 @@ class TestDiagnosticsStore(Base):
         meta = panel.read_diag_meta(job.id)
         self.assertEqual(meta["summary"], "堆内存使用率偏高")
         self.assertEqual(meta["severity"], "warning")
-        items = panel.list_diag_reports("demo")
+        items, total = panel.list_diag_reports("demo")
         self.assertIn(job.id, [item["id"] for item in items])
+        self.assertEqual(total, len(items))
         self.assertIsNotNone(panel.latest_diag_report("demo"))
         self.assertIn("Full thread dump", panel.read_diag_raw(job.id, "stack"))
         self.assertIsNone(panel.read_diag_raw(job.id, "nope"))
+
+    def test_history_order_uses_numeric_seq(self):
+        """同一秒内的多次诊断要按 seq 数字倒序，而不是按字符串（-10 在 -9 前）。"""
+        stamp = "2026-12-10 10:00:00"
+        for seq in (9, 10, 11):
+            job = panel.Job("demo-1796697709-%d" % seq, "demo", "diag", "性能诊断")
+            job.started = time.time() - 10
+            job.ended = job.started + 10
+            report = self.make_report(job)
+            report["started"] = stamp
+            panel.save_diag_report(job, self.project, "localhost", report)
+        items, _total = panel.list_diag_reports("demo")
+        got = [item["id"] for item in items if item["id"].startswith("demo-1796697709-")]
+        self.assertEqual(got, ["demo-1796697709-11",
+                               "demo-1796697709-10",
+                               "demo-1796697709-9"])
+
+    def test_history_filter_and_paging(self):
+        warn = self.make_job("demo-1-3")
+        panel.save_diag_report(warn, self.project, "localhost", self.make_report(warn, findings=[
+            {"rule": "heap-high", "severity": "warning", "title": "堆内存使用率偏高"},
+        ]))
+        crit = self.make_job("demo-1-4")
+        panel.save_diag_report(crit, self.project, "localhost", self.make_report(crit, findings=[
+            {"rule": "deadlock", "severity": "critical", "title": "检测到死锁"},
+        ]))
+        self.assertEqual([i["id"] for i in self.run_filter(severity="critical")["items"]],
+                         [crit.id])
+        self.assertEqual(self.run_filter(keyword="死锁")["total"], 1)
+        page1 = self.run_filter(limit=1, offset=0)
+        page2 = self.run_filter(limit=1, offset=1)
+        self.assertEqual(page1["total"], page2["total"])
+        self.assertNotEqual([i["id"] for i in page1["items"]],
+                            [i["id"] for i in page2["items"]])
+
+    def run_filter(self, **kwargs):
+        items, total = panel.list_diag_reports("demo", **kwargs)
+        return {"items": items, "total": total}
+
+    def test_compare_and_auto_baseline(self):
+        base = self.make_job("demo-2-1", started=time.time() - 7200,
+                             ended=time.time() - 7184)
+        base_report = self.make_report(base)
+        base_report["jvm"] = {"heap": {"pct": 50.0, "used_mb": 1000.0}}
+        base_report["process"] = {"cpu_pct": 10.0}
+        panel.save_diag_report(base, self.project, "localhost", base_report)
+
+        curr = self.make_job("demo-2-2", started=time.time() - 60,
+                             ended=time.time() - 44)
+        curr_report = self.make_report(curr, findings=[
+            {"rule": "heap-high", "severity": "warning", "title": "堆内存使用率偏高"},
+        ])
+        curr_report["jvm"] = {"heap": {"pct": 92.0, "used_mb": 1800.0}}
+        curr_report["process"] = {"cpu_pct": 25.0}
+        panel.save_diag_report(curr, self.project, "localhost", curr_report)
+
+        self.assertEqual(panel.diag_baseline_for(curr.id), base.id)
+        diff = panel.diag_compare(curr.id, base.id)
+        rows = {row["key"]: row for row in diff["rows"]}
+        self.assertEqual(rows["heap_pct"]["delta"], 42.0)
+        self.assertEqual(rows["heap_used_mb"]["pct"], 80.0)
+        self.assertIn("heap-high", [f["rule"] for f in diff["findings"]["new"]])
+        self.assertEqual(diff["base_meta"]["host"], "localhost")
+
+    def test_compare_missing_base(self):
+        job = self.make_job("demo-2-3")
+        panel.save_diag_report(job, self.project, "localhost", self.make_report(job))
+        with self.assertRaises(ValueError):
+            panel.diag_compare(job.id, "demo-9-99")
+        self.assertIsNone(panel.diag_baseline_for(job.id))
 
     def test_update_diag_meta_after_job_finish(self):
         job = panel.Job("demo-1-2", "demo", "diag", "性能诊断")
@@ -2250,6 +2333,54 @@ class TestDiagnosticsHttp(HttpBase):
         code, raw = self.get("/api/projects/demo/diagnostics")
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(raw)["items"], [])
+
+    def test_history_list_paging_and_compare_http(self):
+        """历史列表带 total / 分页参数，compare 走 HTTP 也能拿到差异。"""
+        base = panel.Job("demo-7-1", "demo", "diag", "性能诊断")
+        base.started = time.time() - 7200
+        base.ended = base.started + 16
+        base_report = {
+            "report_version": 1, "job": base.id, "project": "demo", "host": "localhost",
+            "started": panel.bj_str(base.started), "jvm": {"heap": {"pct": 40.0}},
+            "findings": [], "series": [],
+        }
+        panel.save_diag_report(base, self.project, "localhost", base_report)
+
+        cur = panel.Job("demo-7-2", "demo", "diag", "性能诊断")
+        cur.started = time.time() - 60
+        cur.ended = cur.started + 16
+        cur_report = {
+            "report_version": 1, "job": cur.id, "project": "demo", "host": "localhost",
+            "started": panel.bj_str(cur.started), "jvm": {"heap": {"pct": 88.0}},
+            "findings": [{"rule": "heap-high", "severity": "warning", "title": "堆偏高"}],
+            "series": [],
+        }
+        panel.save_diag_report(cur, self.project, "localhost", cur_report)
+
+        code, raw = self.get("/api/projects/demo/diagnostics?limit=1&offset=0")
+        self.assertEqual(code, 200)
+        page = json.loads(raw)
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(len(page["items"]), 1)
+        self.assertEqual(page["items"][0]["id"], cur.id)
+
+        code, raw = self.get("/api/projects/demo/diagnostics?severity=warning")
+        self.assertEqual([i["id"] for i in json.loads(raw)["items"]], [cur.id])
+
+        # 不给 base 时自动取上一次
+        code, raw = self.get("/api/diagnostics/%s/compare" % cur.id)
+        self.assertEqual(code, 200, raw)
+        diff = json.loads(raw)
+        self.assertEqual(diff["base"], base.id)
+        heap = [row for row in diff["rows"] if row["key"] == "heap_pct"][0]
+        self.assertEqual(heap["delta"], 48.0)
+        self.assertEqual([f["rule"] for f in diff["findings"]["new"]], ["heap-high"])
+
+        code, raw = self.get("/api/diagnostics/%s/compare?base=demo-7-999" % cur.id)
+        self.assertEqual(code, 404)
+
+        for jid in (base.id, cur.id):
+            panel.DIAG.pop(jid, None)
 
     def test_config_exposes_diag_action(self):
         code, raw = self.get("/api/config")

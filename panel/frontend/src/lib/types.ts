@@ -841,4 +841,30 @@ export interface DiagnosticsMeta {
 
 export interface DiagnosticsListResponse {
   items: DiagnosticsMeta[];
+  total?: number;
+  limit?: number;
+  offset?: number;
+}
+
+export interface DiagnosticsCompareRow {
+  key: string;
+  label: string;
+  unit: string;
+  base: number | null;
+  current: number | null;
+  delta: number | null;
+  pct: number | null;
+}
+
+export interface DiagnosticsCompareResponse {
+  job: string;
+  base: string;
+  current_meta?: { started?: string; host?: string; duration?: number | null };
+  base_meta?: { started?: string; host?: string; duration?: number | null };
+  rows: DiagnosticsCompareRow[];
+  findings: {
+    new: DiagnosticsFinding[];
+    resolved: DiagnosticsFinding[];
+    persisted: DiagnosticsFinding[];
+  };
 }

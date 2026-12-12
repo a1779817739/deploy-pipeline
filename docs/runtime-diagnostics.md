@@ -1,7 +1,7 @@
 # 运行时性能诊断（内存 / GC / 线程栈）
 
 日期：2026-12-09
-状态：P0 后端 + P1 前端 + LLM 解读已实现（heap dump / Actuator 待接）
+状态：P0 后端 + P1 前端 + LLM 解读已实现；历史回看与对比已实现（heap dump / Actuator 待接）
 范围：面板极简路径（`panel/panel.py` + `panel/frontend/`）
 
 实现进度（2026-12-10）：
@@ -9,6 +9,12 @@
 - 已实现：`REMOTE_DIAG` 采集脚本、`panel/diagnostics.py` 解析/聚合/规则、报告落盘、
   `POST /api/projects/<id>/action/diag`、`GET /api/diagnostics/<id>`、原始数据/列表接口、
   保留清理、前端「性能诊断」弹窗 / 五标签报告 / 实时趋势、AI 证据包 / 脱敏 / 预览 / 云模型调用。
+- 历史（2026-12-11）：弹窗新增 **历史诊断** 视图（过滤 / 搜索 / 分页 / 只读回看），
+  报告页新增 **与上次对比**；后端列表接口支持 `offset/severity/host/q` 并返回 `total`，
+  新增 `GET /api/diagnostics/<id>/compare`；修复同一秒内多份报告的排序错误（`-10` 排在 `-9` 前）。
+- Tomcat 修复（2026-12-12）：`ps` 默认截断长命令行，把末尾的 `-Dcatalina.base=` 截掉，
+  导致 Tomcat 实例诊断一直 `pid_not_found`；改用 `ps -ww`（并加 `-Dcatalina.home=` 兜底），
+  真机 video3g 验证 `pid=17537 / jdk=8 / attach=ok` 成功。
 - 真机验证：statistics-server（JDK 8 JRE + JDK 工具）5 秒诊断成功；
   `jcmd VM.version` 兼容没有 `release` 文件的 JDK 8 包；PID 匹配只保留 `exe` 指向 java 的进程。
 - AI 真机验证：New API 网关 + `deepseek-flash`，Base URL 带 `/v1`、`max_tokens=8192`，
@@ -255,10 +261,17 @@ JRE 的 Tomcat 尤其建议开：
 按优先级：
 
 1. **`diag_pid_file`**：如 `{root}/app/app.pid`；读第一行数字，校验 `/proc/<pid>` 存在；
-2. **Tomcat**：`ps -eo pid=,args= | grep -F -- "-Dcatalina.base=<tomcat_home>"`；
+2. **Tomcat**：`ps -ww -eo pid=,args= | grep -F -- "-Dcatalina.base=<tomcat_home>"`；
+   若匹配不到再退 `-Dcatalina.home=<tomcat_home>`（CATALINA_BASE 默认等于 home）；
 3. **`diag_match`**（默认继承 `health_process`；再没有就用 `artifact` 的具体文件名兜底）：`pgrep -f`；
 4. **`jps -l`**：JDK 环境下按 jar / 主类名匹配（第一版未单独实现，走 pgrep 兜底）；
 5. **`ps -ef | grep java`**：最后兜底，按 artifact 文件名匹配。
+
+> **`ps` 必须带 `-ww`**：Tomcat 的 java 命令行很长（大量 `-D` 参数 + 长 classpath），
+> `-Dcatalina.base=` 往往排在末尾。`ps` 默认按终端宽度截断参数（无 tty 时按 80 列），
+> 会把末尾的 `-Dcatalina.base=` 截掉，导致 grep 不到、误报「找不到匹配的 Java 进程」。
+> `-ww` 关闭截断后配合「只保留 exe 指向 java 的候选」，顺带把 grep 自身的进程也过滤掉。
+> 这一条是 2026-12-12 修复的实际线上问题（Tomcat 实例诊断一直 `pid_not_found`）。
 
 规则：
 
@@ -632,13 +645,55 @@ GET /api/diagnostics/<job-id>/raw?kind=stack|jstat|histo
 
 返回 `text/plain`，单次最多 1 MB，超出只给尾部。
 
-### 16.4 报告列表
+### 16.4 报告列表（历史）
 
 ```http
-GET /api/projects/<id>/diagnostics?limit=10
+GET /api/projects/<id>/diagnostics?limit=10&offset=0&severity=warning&host=&q=
 ```
 
-返回 `{"items":[{"id","job","started","duration","summary","severity","findings"}]}`，最新在前。
+返回 `{"items":[...],"total":N,"limit":L,"offset":O}`，最新在前。
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `limit` | 20 | 1~100 |
+| `offset` | 0 | 分页起点 |
+| `severity` | 空 | `critical` / `warning` / `info`，可逗号组合，如 `warning,critical` |
+| `host` | 空 | 精确匹配报告里的主机 |
+| `q` | 空 | 在结论（summary）、错误、主机上做不区分大小写的子串匹配 |
+
+`items` 每项是 `meta.json` 的内容：`id / job / project / project_name / host / state /
+started / ended / duration / summary / severity / findings(条数) / source / window / error`。
+
+排序按「开始时间 + 作业 id 末尾的 seq 数字」。**不要直接比较 id 字符串**：`id` 形如
+`<project>-<epoch>-<seq>`，字符串比较会把 `-10` 排在 `-9` 前面，同一秒内的多次诊断顺序就反了。
+
+### 16.4.1 与历史报告对比
+
+```http
+GET /api/diagnostics/<job-id>/compare?base=<base-job-id>
+```
+
+- `base` 省略时自动选：**同项目、同主机、比本次更早的最近一份**报告（`diag_baseline_for`）；
+- 没有可对比的基线 → `404`「没有可对比的历史报告」；
+- 返回：
+
+```json
+{
+  "job": "<job-id>", "base": "<base-job-id>",
+  "current_meta": {"started": "...", "host": "...", "duration": 16.0},
+  "base_meta":    {"started": "...", "host": "...", "duration": 16.0},
+  "rows": [
+    {"key": "heap_pct", "label": "堆使用率", "unit": "%",
+     "base": 55.0, "current": 92.0, "delta": 37.0, "pct": 67.3}
+  ],
+  "findings": {"new": [...], "resolved": [...], "persisted": [...]}
+}
+```
+
+- `delta = current - base`；`pct = delta / |base| × 100`，`base` 为 0 或缺失时 `pct` 为 `null`；
+- 只比较稳定标量（堆 / Old / Metaspace / CPU / RSS / 线程 / FD / FGC / GC 占比 / load），
+  不比较 `series`、线程栈和直方图明细；
+- `findings` 按 `rule` 取差集：`new` 是本次新增、`resolved` 是本次消失、`persisted` 是仍存在。
 
 ### 16.5 Heap dump（未实现）
 
@@ -717,13 +772,38 @@ panel/data/
 - 打开参数弹窗；
 - 诊断作业会出现在「最近活动 → 作业日志」里，`action=diag`，标签「性能诊断」。
 
-### 18.2 弹窗三步
+### 18.2 弹窗四步
 
 1. **参数/探测**：窗口（5/15/30/60）、间隔（0.5/1/2/5 秒）、线程栈次数（1~3）、
-   直方图模式（关/近似/准确）、主机；
+   直方图模式（关/近似/准确）、主机；底部有 **历史诊断** 入口；
 2. **采集中**：进度条、SSE 日志、实时卡片（堆、CPU、RSS、线程、GC）、SVG 折线；
    每秒轮询 `/api/diagnostics/<jid>`；可取消；
-3. **报告**：五个标签页 + 结论。
+3. **报告**：先把「结论 + 与上次对比 + AI 解读」放前面，再是五个标签页；
+4. **历史**：`DiagnosticsHistory`（`components/diagnostics-history.tsx`）列出本项目所有已落盘报告，
+   支持按级别过滤、按结论/主机搜索、分页；点一条 **只读回看**（顶部有「历史报告只读回看」提示
+   和「返回列表」），不会重新采集，能进入 AI 解读与「与上次对比」。
+
+> 历史入口同时放在**弹窗标题栏右上角**（「历史」按钮，参数页和报告页都常驻可见），
+> 因为底部卡片在矮屏上可能落在折叠线以下，需要滚动才看得到。
+
+### 18.2.2 常驻页面会跑旧前端（更新提示）
+
+面板是常驻网页：重新 `pnpm build` 生成新的 `index-<hash>.js` 后，**已经打开的标签页
+仍会继续跑旧 JS**，表现为「新功能看不到」。`components/update-watcher.tsx` 每 60 秒
+比对服务端 `index.html` 引用的 bundle 与当前运行的 bundle，一旦不同就弹一个持久的
+「面板已更新，刷新后生效」提示，带 **立即刷新** 按钮。更新或排查「入口消失」时，
+先确认标签页有没有刷新过（服务端对 `index.html` 和静态资源都是 `Cache-Control: no-store`，
+所以一次刷新就能拿到新版本）。
+
+
+### 18.2.1 历史为什么必须留在弹窗里
+
+诊断报告本来就落盘在 `data/diag/`，也有 `GET /api/projects/<id>/diagnostics` 列表接口，
+但第一版前端没有接：**弹窗一关，这份报告就再也打不开了**，只能去服务器翻 JSON。
+所以历史入口直接做在诊断弹窗里（而不是另开一个页面），和「跑一次诊断」在同一个心智模型下：
+
+- 跑完 → 报告；想看以前的 → 同一个弹窗里点「历史诊断」；
+- 打开历史报告后，「与上次对比」自动挑比它更早的一份作基线，可以直接比较两次发布前后。
 
 ### 18.3 报告标签页
 
@@ -742,7 +822,8 @@ panel/data/
 ### 18.4 类型与构建
 
 - `types.ts` 增加 `DiagnosticsReport` 及其子结构；
-- `api.ts` 增加 `startDiagnose` / `loadDiagnostics` / `loadDiagnosticsList` / `loadDiagnosticsRaw`；
+- `api.ts` 增加 `startDiagnose` / `loadDiagnostics` / `loadDiagnosticsList` / `loadDiagnosticsRaw`
+  / `compareDiagnostics`；
 - 改完执行 `pnpm typecheck`、`pnpm build`，更新 `panel/static/`。
 
 ## 19. LLM 解读（已实现）
@@ -852,7 +933,7 @@ LLM 只做**解释层**：把规则和指标翻译成人话、排假设优先级
 
 | 场景 | 处理 |
 | --- | --- |
-| 找不到 PID | 失败，列出匹配规则和候选，提示配 `diag_pid_file` / `diag_match` |
+| 找不到 PID | 失败，列出匹配规则和候选，提示配 `diag_pid_file` / `diag_match`；Tomcat 模式额外提示「实例可能没运行 / 自定义 CATALINA_BASE」 |
 | 多个 PID | 失败，列出 PID + 截断 cmdline，要求收窄匹配 |
 | PID 不是 Java | 失败，提示检查匹配规则 |
 | `jcmd` attach 被拒 | 报告里 `attach=denied`，提示「用 root / 与应用同用户 / 配 Actuator」 |
@@ -943,6 +1024,9 @@ JSON 输出解析、`/chat/completions` 请求与响应解析。
 
 - AI 设置读写、Key 文件写入/清除、Key 明文不回传、非法 base_url；
 - 报告保存、读取、列表、原始数据；
+- 历史列表分页 / 级别过滤 / 关键字搜索、`total` 回传；
+- 同一秒内多份报告按 seq 数字倒序（`-11 / -10 / -9`）；
+- `compare` 自动挑基线、显式 `base`、缺少基线 404、路径穿越 404；
 - 作业结束后补正状态；
 - 按天 + 保留份数清理；
 - 参数校验 400、冷却 429、报告 404；
@@ -960,7 +1044,7 @@ JSON 输出解析、`/chat/completions` 请求与响应解析。
 
 ```bash
 cd panel
-python -m unittest test_panel.py         # 193 项
+python -m unittest test_panel.py         # 220 项
 python -m unittest test_diagnostics.py   # 15 项
 python -m unittest test_llm.py           # 9 项
 cd frontend && pnpm typecheck && pnpm build
@@ -971,8 +1055,8 @@ cd frontend && pnpm typecheck && pnpm build
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
 | P0 后端 | PID 发现、`REMOTE_DIAG`、jstat/proc/Thread.print/quick histo 解析、报告、接口、单测 | ✅ 已完成 |
-| P1 前端 | 诊断弹窗、五标签报告、实时图表、histo 展示 | ✅ 已完成 |
-| P2 深度 | live histogram、heap dump 下载、上次报告对比、GC 日志解析 | 部分：live histo / 对比已完成；dump / GC 日志待做 |
+| P1 前端 | 诊断弹窗、五标签报告、实时图表、histo 展示、**历史回看 / 过滤 / 分页** | ✅ 已完成 |
+| P2 深度 | live histogram、heap dump 下载、上次报告对比、GC 日志解析 | 部分：live histo / **对比（含自动基线）** 已完成；dump / GC 日志待做 |
 | P3 AI | 证据包、脱敏、预览、云模型、评测 | ✅ 已实现（默认启用；需配置 Key；真实 Key 待你提供） |
 | P4 增强 | JFR OldObjectSample、虚拟线程完整解析、MAT CLI、Go pprof | 待做 |
 
@@ -989,7 +1073,9 @@ cd frontend && pnpm typecheck && pnpm build
 - [ ] heap dump 能下载、校验、删除服务器文件；本地 600 权限；LLM 证据包不含 dump；
 - [x] AI 预览不含密码/手机号/身份证/银行卡/邮箱；未确认不发送（单测覆盖，真实 Key 待配）；
 - [x] 诊断与发布互斥；取消后无残留进程/临时文件（fixtures / mock 覆盖）；
-- [x] `test_panel.py` 全绿，`pnpm typecheck` / `pnpm build` 通过；
+- [x] 性能诊断支持查看历史：弹窗内列出已落盘报告，可过滤 / 搜索 / 分页，点开只读回看（真浏览器验证）；
+- [x] 与上次对比：自动挑同项目同主机更早的一份作基线，展示 delta / pct 和新增/消失结论；
+- [x] `test_panel.py` 全绿（220 项），`pnpm typecheck` / `pnpm build` 通过；
 - [x] 文档（本文件 + `panel/README.md`）更新。
 
 ## 28. 风险与开放问题

@@ -1627,7 +1627,30 @@ def read_diag_meta(jid):
         return None
 
 
-def list_diag_reports(project=None, limit=20):
+def _diag_sort_key(meta):
+    """历史排序用：先按开始时间，再按作业 id 里的 seq 数字。
+
+    id 形如 <project>-<epoch>-<seq>。之前直接比较 id 字符串，
+    "-10" 会排在 "-9" 前面，同一秒内的多次诊断顺序就反了。
+    """
+    started = meta.get("started") or ""
+    stamp = 0.0
+    if started:
+        try:
+            stamp = datetime.datetime.strptime(
+                started, "%Y-%m-%d %H:%M:%S").replace(tzinfo=BJ_TZ).timestamp()
+        except ValueError:
+            stamp = 0.0
+    seq = 0
+    jid = str(meta.get("id") or "")
+    tail = jid.rsplit("-", 1)[-1]
+    if tail.isdigit():
+        seq = int(tail)
+    return (stamp, seq)
+
+
+def list_diag_reports_all(project=None):
+    """同项目（或全部）的诊断历史，最新在前。limit 由调用方决定。"""
     root = diag_root()
     items = []
     try:
@@ -1643,13 +1666,37 @@ def list_diag_reports(project=None, limit=20):
         if project and meta.get("project") != project:
             continue
         items.append(meta)
-    items.sort(key=lambda item: (item.get("started") or "", item.get("id") or ""), reverse=True)
-    return items[:max(1, int(limit))]
+    items.sort(key=_diag_sort_key, reverse=True)
+    return items
+
+
+def list_diag_reports(project=None, limit=20, offset=0, severity=None, host=None,
+                      keyword=None):
+    """诊断历史列表；支持 offset 分页和 severity / host / 关键字过滤。"""
+    items = list_diag_reports_all(project)
+    if severity:
+        wanted = {s.strip() for s in str(severity).split(",") if s.strip()}
+        items = [item for item in items if (item.get("severity") or "") in wanted]
+    if host:
+        items = [item for item in items if item.get("host") == host]
+    if keyword:
+        needle = str(keyword).strip().lower()
+        if needle:
+            def _matches(item):
+                haystack = "%s %s %s" % (
+                    item.get("summary") or "", item.get("error") or "",
+                    item.get("host") or "")
+                return needle in haystack.lower()
+            items = [item for item in items if _matches(item)]
+    total = len(items)
+    start = max(0, int(offset))
+    count = max(1, int(limit))
+    return items[start:start + count], total
 
 
 def latest_diag_report(project_id, exclude_jid=None, host=None):
     """给「与上次报告对比」用：拿同项目（同主机）最近一份完成报告。"""
-    for meta in list_diag_reports(project_id, limit=10):
+    for meta in list_diag_reports_all(project_id)[:10]:
         if exclude_jid and meta.get("id") == exclude_jid:
             continue
         if host and meta.get("host") != host:
@@ -1671,6 +1718,110 @@ def read_diag_raw(jid, kind):
     with open(path, "rb") as f:
         data = f.read(1024 * 1024 + 1)
     return data[:1024 * 1024].decode("utf-8", "replace")
+
+
+def diag_compare(job_id, base_id):
+    """两份诊断报告的关键指标对比（本次 vs 基线）。
+
+    只挑稳定的标量指标，不比较 series / 线程栈 / 直方图明细。
+    delta = 本次 - 基线；pct = 相对基线的变化百分比（基线为 0 时置空）。
+    """
+    current = diag_report_for(job_id)
+    base = diag_report_for(base_id)
+    if not current:
+        raise ValueError("诊断报告不存在或已清理：%s" % job_id)
+    if not base:
+        raise ValueError("基线报告不存在或已清理：%s" % base_id)
+
+    def pick(report, path):
+        node = report
+        for key in path:
+            if not isinstance(node, dict):
+                return None
+            node = node.get(key)
+        if node is None or isinstance(node, (dict, list)):
+            return None
+        try:
+            return float(node)
+        except (TypeError, ValueError):
+            return None
+
+    metrics = [
+        ("heap_pct", "堆使用率", ("jvm", "heap", "pct"), "%"),
+        ("heap_used_mb", "堆已用", ("jvm", "heap", "used_mb"), "MB"),
+        ("old_mb", "Old 区", ("jvm", "regions", "old_mb"), "MB"),
+        ("metaspace_mb", "Metaspace", ("jvm", "nonheap", "metaspace_mb"), "MB"),
+        ("cpu_pct", "进程 CPU", ("process", "cpu_pct"), "%"),
+        ("rss_mb", "进程 RSS", ("process", "rss_mb"), "MB"),
+        ("threads", "线程数", ("process", "threads"), ""),
+        ("fds", "打开 FD", ("process", "fds"), ""),
+        ("fgc", "Full GC 累计", ("jvm", "gc", "fgc"), ""),
+        ("gc_time_pct", "GC 时间占比", ("jvm", "gc", "gc_time_pct"), "%"),
+        ("load1", "系统 load1", ("system", "load1"), ""),
+        ("threads_live", "JVM 活线程", ("jvm", "threads", "live"), ""),
+    ]
+    rows = []
+    for key, label, path, unit in metrics:
+        before = pick(base, path)
+        after = pick(current, path)
+        row = {
+            "key": key, "label": label, "unit": unit,
+            "base": before, "current": after,
+            "delta": None, "pct": None,
+        }
+        if before is not None and after is not None:
+            row["delta"] = round(after - before, 2)
+            if before:
+                row["pct"] = round((after - before) / abs(before) * 100, 1)
+        rows.append(row)
+
+    def rules(report):
+        return {f.get("rule"): f for f in (report.get("findings") or []) if f.get("rule")}
+
+    base_rules = rules(base)
+    curr_rules = rules(current)
+    return {
+        "job": job_id,
+        "base": base_id,
+        "current_meta": {
+            "started": current.get("started"), "host": current.get("host"),
+            "duration": current.get("duration"),
+        },
+        "base_meta": {
+            "started": base.get("started"), "host": base.get("host"),
+            "duration": base.get("duration"),
+        },
+        "rows": rows,
+        "findings": {
+            "new": [curr_rules[r] for r in curr_rules if r not in base_rules],
+            "resolved": [base_rules[r] for r in base_rules if r not in curr_rules],
+            "persisted": [curr_rules[r] for r in curr_rules if r in base_rules],
+        },
+    }
+
+
+def diag_baseline_for(job_id):
+    """给「与上一次对比」挑基线：同项目同主机、比本次更早的最近一份报告。"""
+    try:
+        meta = read_diag_meta(job_id) or {}
+    except ValueError:
+        return None
+    report = diag_report_for(job_id) or {}
+    project = meta.get("project") or report.get("project")
+    host = meta.get("host") or report.get("host")
+    if not project:
+        return None
+    current_key = _diag_sort_key({"started": meta.get("started") or report.get("started"),
+                                  "id": job_id})
+    for item in list_diag_reports_all(project):
+        if item.get("id") == job_id:
+            continue
+        if host and item.get("host") != host:
+            continue
+        if _diag_sort_key(item) >= current_key:
+            continue
+        return item.get("id")
+    return None
 
 
 def diag_cooldown_remaining(project_id, opts):
@@ -5015,6 +5166,20 @@ class Handler(BaseHTTPRequestHandler):
                 "cached": report.get("ai") or None,
             })
 
+        # 运行时诊断：与历史报告对比（base 省略时自动取上一次）
+        m = re.match(r"^/api/diagnostics/([^/]+)/compare$", path)
+        if m:
+            jid = m.group(1)
+            base_id = ((qs.get("base") or [""])[0] or "").strip()
+            try:
+                if not base_id:
+                    base_id = diag_baseline_for(jid) or ""
+                    if not base_id:
+                        return self._json({"error": "没有可对比的历史报告"}, 404)
+                return self._json(diag_compare(jid, base_id))
+            except ValueError as compare_error:
+                return self._json({"error": str(compare_error)}, 404)
+
         # 运行时诊断：partial 在内存里，完成后以 data/diag/<jid>/report.json 为准
         m = re.match(r"^/api/diagnostics/([^/]+)/raw$", path)
         if m:
@@ -5058,8 +5223,22 @@ class Handler(BaseHTTPRequestHandler):
                 limit = int((qs.get("limit") or ["20"])[0])
             except ValueError:
                 limit = 20
+            try:
+                offset = int((qs.get("offset") or ["0"])[0])
+            except ValueError:
+                offset = 0
             limit = max(1, min(limit, 100))
-            return self._json({"items": list_diag_reports(p["id"], limit)})
+            offset = max(0, offset)
+            severity = ((qs.get("severity") or [""])[0] or "").strip().lower() or None
+            host = ((qs.get("host") or [""])[0] or "").strip() or None
+            keyword = ((qs.get("q") or [""])[0] or "").strip() or None
+            items, total = list_diag_reports(
+                p["id"], limit=limit, offset=offset,
+                severity=severity, host=host, keyword=keyword)
+            return self._json({
+                "items": items, "total": total,
+                "limit": limit, "offset": offset,
+            })
 
         m = re.match(r"^/api/projects/([^/]+)/status$", path)
         if m:

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, AlertTriangle, RefreshCw, Sparkles, Square } from 'lucide-react';
+import { Activity, AlertTriangle, ChevronLeft, History, RefreshCw, Sparkles, Square } from 'lucide-react';
 import {
   Badge,
   Button,
@@ -18,6 +18,7 @@ import {
 } from '@/components/ui';
 import {
   cancelJob,
+  compareDiagnostics,
   loadDiagnostics,
   loadJob,
   previewDiagnosticsAi,
@@ -27,12 +28,14 @@ import {
 import type {
   DiagnoseRequest,
   DiagnosticsAiPreview,
+  DiagnosticsCompareResponse,
   DiagnosticsFinding,
   DiagnosticsHistoMode,
   DiagnosticsReport,
   Project,
 } from '@/lib/types';
 import { cn } from '@/lib/utils';
+import { DiagnosticsHistory } from '@/components/diagnostics-history';
 
 export interface DiagnoseDialogProps {
   project: Project | null;
@@ -40,7 +43,7 @@ export interface DiagnoseDialogProps {
   onOpenChange(open: boolean): void;
 }
 
-type Phase = 'form' | 'running' | 'report';
+type Phase = 'form' | 'running' | 'report' | 'history';
 
 const STATE_ORDER = ['RUNNABLE', 'BLOCKED', 'WAITING', 'TIMED_WAITING', 'NEW', 'TERMINATED'];
 
@@ -170,6 +173,78 @@ function SourceLine({ report }: { report: DiagnosticsReport }) {
   );
 }
 
+function ComparePanel({ diff }: { diff: DiagnosticsCompareResponse }) {
+  const rows = (diff.rows || []).filter((row) => row.base !== null || row.current !== null);
+  const unit = (row: typeof rows[number]) => (row.unit === '%' ? '%' : row.unit === 'MB' ? ' MB' : '');
+  const worse = (row: typeof rows[number]) =>
+    row.key === 'heap_pct' || row.key === 'heap_used_mb' || row.key === 'old_mb'
+      || row.key === 'metaspace_mb' || row.key === 'cpu_pct' || row.key === 'rss_mb'
+      || row.key === 'fgc' || row.key === 'gc_time_pct' || row.key === 'threads' || row.key === 'fds';
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+        <span>基线 {diff.base}</span>
+        {diff.base_meta?.started ? <span>· {diff.base_meta.started}</span> : null}
+        <span>→ 本次 {diff.current_meta?.started || '—'}</span>
+      </div>
+      <div className="overflow-hidden rounded-xl border border-border">
+        <table className="w-full text-left text-xs">
+          <thead className="bg-muted/50 text-[11px] text-muted-foreground">
+            <tr>
+              <th className="px-3 py-2 font-medium">指标</th>
+              <th className="px-3 py-2 text-right font-medium">上次</th>
+              <th className="px-3 py-2 text-right font-medium">本次</th>
+              <th className="px-3 py-2 text-right font-medium">变化</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border">
+            {rows.map((row) => {
+              const up = (row.delta ?? 0) > 0;
+              const tone = row.delta === null || row.delta === 0
+                ? 'text-muted-foreground'
+                : worse(row) === up
+                  ? 'text-warning'
+                  : 'text-success';
+              return (
+                <tr key={row.key}>
+                  <td className="px-3 py-1.5">{row.label}</td>
+                  <td className="px-3 py-1.5 text-right font-mono text-muted-foreground">
+                    {row.base === null ? '—' : `${row.base}${unit(row)}`}
+                  </td>
+                  <td className="px-3 py-1.5 text-right font-mono">
+                    {row.current === null ? '—' : `${row.current}${unit(row)}`}
+                  </td>
+                  <td className={cn('px-3 py-1.5 text-right font-mono', tone)}>
+                    {row.delta === null
+                      ? '—'
+                      : `${row.delta > 0 ? '+' : ''}${row.delta}${unit(row)}${row.pct === null ? '' : ` (${row.pct > 0 ? '+' : ''}${row.pct}%)`}`}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {(diff.findings?.new?.length || diff.findings?.resolved?.length) ? (
+        <div className="grid gap-2 md:grid-cols-2">
+          {(diff.findings.new || []).length ? (
+            <div className="rounded-xl border border-warning/30 bg-warning-soft px-3 py-2 text-[11px] text-warning">
+              <div className="font-semibold">新增结论</div>
+              {(diff.findings.new || []).map((finding) => <div key={finding.rule}>{finding.title}</div>)}
+            </div>
+          ) : null}
+          {(diff.findings.resolved || []).length ? (
+            <div className="rounded-xl border border-border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
+              <div className="font-semibold text-success">已消失</div>
+              {(diff.findings.resolved || []).map((finding) => <div key={finding.rule}>{finding.title}</div>)}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function DiagnoseDialog({ project, open, onOpenChange }: DiagnoseDialogProps) {
   const [phase, setPhase] = useState<Phase>('form');
   const [seconds, setSeconds] = useState(15);
@@ -186,6 +261,11 @@ export function DiagnoseDialog({ project, open, onOpenChange }: DiagnoseDialogPr
   const [aiPreview, setAiPreview] = useState<DiagnosticsAiPreview | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState('');
+  const [historyKey, setHistoryKey] = useState(0);
+  const [viewingHistory, setViewingHistory] = useState(false);
+  const [compare, setCompare] = useState<DiagnosticsCompareResponse | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState('');
   const cancelled = useRef(false);
 
   const hosts = project?.hosts || [];
@@ -202,6 +282,10 @@ export function DiagnoseDialog({ project, open, onOpenChange }: DiagnoseDialogPr
     setAiPreview(null);
     setAiError('');
     setAiLoading(false);
+    setViewingHistory(false);
+    setCompare(null);
+    setCompareError('');
+    setCompareLoading(false);
     setSeconds(15);
     setIntervalMs(1000);
     setDumps(2);
@@ -232,6 +316,8 @@ export function DiagnoseDialog({ project, open, onOpenChange }: DiagnoseDialogPr
             } else {
               setError('诊断作业结束，但没有生成报告；请到「最近活动 → 作业日志」查看采集输出。');
             }
+            setViewingHistory(false);
+            setHistoryKey((value) => value + 1);
             setPhase('report');
           }
           return;
@@ -300,6 +386,44 @@ export function DiagnoseDialog({ project, open, onOpenChange }: DiagnoseDialogPr
     setAiPreview(null);
     setAiError('');
     setAiLoading(false);
+    setCompare(null);
+    setCompareError('');
+    setViewingHistory(false);
+    setHistoryKey((value) => value + 1);
+  }
+
+  /** 从历史列表打开一份旧报告：只读回看，不会重新采集。 */
+  async function openHistoryReport(id: string) {
+    setError('');
+    setAiPreview(null);
+    setAiError('');
+    setCompare(null);
+    setCompareError('');
+    setViewingHistory(true);
+    setJobId(id);
+    setJobState('');
+    setPhase('report');
+    try {
+      const loaded = await loadDiagnostics(id);
+      setReport(loaded);
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : String(loadError));
+      setReport(null);
+    }
+  }
+
+  async function loadCompare() {
+    if (!jobId) return;
+    setCompareLoading(true);
+    setCompareError('');
+    try {
+      setCompare(await compareDiagnostics(jobId));
+    } catch (compareLoadError) {
+      setCompare(null);
+      setCompareError(compareLoadError instanceof Error ? compareLoadError.message : String(compareLoadError));
+    } finally {
+      setCompareLoading(false);
+    }
   }
 
   async function previewAi() {
@@ -357,6 +481,17 @@ export function DiagnoseDialog({ project, open, onOpenChange }: DiagnoseDialogPr
             {phase === 'running' ? <Badge variant="warning">{jobState || '采集中'}</Badge> : null}
             {phase === 'report' && report?.partial ? <Badge variant="warning">部分结果</Badge> : null}
             {report?.source?.attach === 'denied' ? <Badge variant="destructive">attach 被拒</Badge> : null}
+            {phase === 'form' || phase === 'report' ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="ml-auto mr-7"
+                onClick={() => setPhase('history')}
+              >
+                <History aria-hidden="true" /> 历史
+              </Button>
+            ) : null}
           </div>
           <DialogDescription className="break-words">
             对运行中的 JVM 做一次按需采样：内存、GC、CPU、线程栈和对象直方图。
@@ -428,7 +563,26 @@ export function DiagnoseDialog({ project, open, onOpenChange }: DiagnoseDialogPr
                 目标机需要是 Linux，并且能找到该进程自己的 jcmd/jstat；只有 JRE 时会降级为进程指标 + 一次
                 SIGQUIT 线程栈。报告会写到 <code className="font-mono">panel/data/diag/</code>，不自动发给 LLM。
               </div>
+
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-card px-3 py-2.5">
+                <History className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <div className="min-w-0 flex-1 text-xs text-muted-foreground">
+                  每次诊断的报告都会保留，可以随时回看或和上次对比。
+                </div>
+                <Button type="button" variant="outline" size="sm" onClick={() => setPhase('history')}>
+                  <History aria-hidden="true" /> 历史诊断
+                </Button>
+              </div>
             </div>
+          ) : null}
+
+          {phase === 'history' ? (
+            <DiagnosticsHistory
+              projectId={project?.id || ''}
+              currentJobId={jobId || undefined}
+              refreshKey={historyKey}
+              onOpen={(id) => void openHistoryReport(id)}
+            />
           ) : null}
 
           {phase === 'running' ? (
@@ -462,6 +616,17 @@ export function DiagnoseDialog({ project, open, onOpenChange }: DiagnoseDialogPr
 
           {phase === 'report' ? (
             <div className="space-y-4">
+              {viewingHistory ? (
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-primary/20 bg-primary/5 px-3 py-2 text-xs text-foreground">
+                  <History className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                  <span className="min-w-0 flex-1">
+                    历史报告只读回看{report?.started ? `（${report.started}）` : ''}，不会重新采集。
+                  </span>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => setPhase('history')}>
+                    <ChevronLeft aria-hidden="true" /> 返回列表
+                  </Button>
+                </div>
+              ) : null}
               {report ? <SourceLine report={report} /> : null}
               {report?.error ? (
                 <div className="rounded-xl border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
@@ -477,6 +642,33 @@ export function DiagnoseDialog({ project, open, onOpenChange }: DiagnoseDialogPr
                   没有命中规则，报告里的指标仍可查看。
                 </div>
               )}
+
+              <div className="rounded-xl border border-border bg-card p-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <History className="size-4 text-primary" aria-hidden="true" />
+                  <span className="text-sm font-semibold text-foreground">与上次对比</span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="ml-auto"
+                    disabled={compareLoading || !jobId}
+                    onClick={() => void loadCompare()}
+                  >
+                    {compareLoading ? <Spinner aria-hidden="true" /> : <History aria-hidden="true" />}
+                    {compare ? '重新对比' : '开始对比'}
+                  </Button>
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                  自动选同项目、同主机、比这份更早的最近一份报告作基线。
+                </p>
+                {compareError ? (
+                  <div className="mt-2 rounded-lg border border-warning/30 bg-warning-soft px-2.5 py-2 text-[11px] text-warning">
+                    {compareError}
+                  </div>
+                ) : null}
+                {compare ? <div className="mt-3"><ComparePanel diff={compare} /></div> : null}
+              </div>
 
               <div className="rounded-xl border border-border bg-card p-3">
                 <div className="flex flex-wrap items-center gap-2">
@@ -753,6 +945,14 @@ export function DiagnoseDialog({ project, open, onOpenChange }: DiagnoseDialogPr
         </div>
 
         <DialogFooter className="shrink-0 flex-wrap border-t border-border bg-muted/20 px-4 py-3 sm:px-6">
+          {phase === 'history' ? (
+            <>
+              <Button type="button" variant="ghost" size="sm" onClick={() => setPhase('form')}>
+                <ChevronLeft aria-hidden="true" /> 返回
+              </Button>
+              <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>关闭</Button>
+            </>
+          ) : null}
           {phase === 'form' ? (
             <>
               <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>取消</Button>
@@ -774,9 +974,15 @@ export function DiagnoseDialog({ project, open, onOpenChange }: DiagnoseDialogPr
           ) : null}
           {phase === 'report' ? (
             <>
-              <Button type="button" variant="ghost" size="sm" onClick={() => { setPhase('form'); setReport(null); setJobId(''); }}>
-                <RefreshCw aria-hidden="true" /> 再采一次
-              </Button>
+              {viewingHistory ? (
+                <Button type="button" variant="ghost" size="sm" onClick={() => setPhase('history')}>
+                  <History aria-hidden="true" /> 历史列表
+                </Button>
+              ) : (
+                <Button type="button" variant="ghost" size="sm" onClick={() => { setPhase('form'); setReport(null); setJobId(''); setCompare(null); setCompareError(''); }}>
+                  <RefreshCw aria-hidden="true" /> 再采一次
+                </Button>
+              )}
               <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>关闭</Button>
             </>
           ) : null}

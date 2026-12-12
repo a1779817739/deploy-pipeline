@@ -15,6 +15,7 @@ import type {
   DiagnoseRequest,
   DiagnosticsAiPreview,
   DiagnosticsAiResponse,
+  DiagnosticsCompareResponse,
   DiagnosticsListResponse,
   DiagnosticsReport,
   GenerateKeyInput,
@@ -556,13 +557,43 @@ export async function loadDiagnostics(
   );
 }
 
+export interface DiagnosticsListOptions {
+  limit?: number;
+  offset?: number;
+  /** 逗号分隔的严重级别：critical / warning / info */
+  severity?: string;
+  host?: string;
+  q?: string;
+}
+
 export async function loadDiagnosticsList(
   projectId: string,
-  limit = 10,
+  options: DiagnosticsListOptions | number = {},
   signal?: AbortSignal,
 ): Promise<DiagnosticsListResponse> {
+  const opts = typeof options === 'number' ? { limit: options } : options;
+  const params = new URLSearchParams();
+  if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+  if (opts.offset !== undefined) params.set('offset', String(opts.offset));
+  if (opts.severity) params.set('severity', opts.severity);
+  if (opts.host) params.set('host', opts.host);
+  if (opts.q) params.set('q', opts.q);
   return request<DiagnosticsListResponse>(
-    withQuery(`/api/projects/${encodeURIComponent(projectId)}/diagnostics`, new URLSearchParams({ limit: String(limit) })),
+    withQuery(`/api/projects/${encodeURIComponent(projectId)}/diagnostics`, params),
+    { signal },
+  );
+}
+
+/** 与历史报告对比；base 省略时后端自动取同项目同主机的上一次。 */
+export async function compareDiagnostics(
+  jobId: string,
+  baseId?: string,
+  signal?: AbortSignal,
+): Promise<DiagnosticsCompareResponse> {
+  const params = new URLSearchParams();
+  if (baseId) params.set('base', baseId);
+  return request<DiagnosticsCompareResponse>(
+    withQuery(`/api/diagnostics/${encodeURIComponent(jobId)}/compare`, params),
     { signal },
   );
 }
