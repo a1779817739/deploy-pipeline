@@ -149,6 +149,18 @@ function tomcatHomeFromProject(project: Project | null | undefined): string {
   return /\/webapps$/i.test(webapps) ? webapps.slice(0, -'/webapps'.length) : '';
 }
 
+/**
+ * Tomcat 的部署目录默认就是 Tomcat 根目录本身（app/ bak/ bin/ temp/ 直接落在其下）。
+ * 老配置里多存了一层 <home>/deploy，导入表单时按「未自定义」处理，
+ * 保存后回到默认值 —— 否则这层目录会一直跟着配置走。
+ */
+function isDefaultDeployRoot(tomcatHome: string, remoteRoot: string): boolean {
+  const root = (remoteRoot || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!root || !tomcatHome) return !root;
+  if (root === tomcatHome) return true;
+  return root === `${tomcatHome}/deploy`;
+}
+
 function createForm(project: Project | null | undefined, defaults: PanelDefaults): ProjectFormState {
   if (!project) {
     return {
@@ -181,7 +193,10 @@ function createForm(project: Project | null | undefined, defaults: PanelDefaults
     war_name: project.war_name || '',
     deploy_as: project.deploy_as || '',
     hosts: (project.hosts || []).join(', '),
-    remote_root: project.remote_root || (isTomcat && tomcatHome ? `${tomcatHome}/deploy` : ''),
+    // 默认部署目录（Tomcat 根目录本身）= 留空交给后端推导，不在表单里钉死一个路径
+    remote_root: isTomcat && isDefaultDeployRoot(tomcatHome, project.remote_root || '')
+      ? ''
+      : project.remote_root || '',
     transport: project.transport || 'ssh',
     ssh_user: project.ssh_user || '',
     ssh_port: text(project.ssh_port),
@@ -205,11 +220,9 @@ function createForm(project: Project | null | undefined, defaults: PanelDefaults
 }
 
 function deriveTomcat(form: ProjectFormState, remoteRootTouched: boolean): ProjectFormState {
-  const home = normalizeTomcatHome(form.tomcat_home);
-  return {
-    ...form,
-    remote_root: remoteRootTouched ? form.remote_root : home ? `${home}/deploy` : '',
-  };
+  // 没手工改过部署目录就保持留空：后端把 Tomcat 模式的部署目录推导成 Tomcat 根目录，
+  // 这样老配置里的 <home>/deploy 会自动变回默认值，而不是被表单原样带回来。
+  return { ...form, remote_root: remoteRootTouched ? form.remote_root : '' };
 }
 
 type FieldProps = {
@@ -256,7 +269,12 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
   const { config, keys, saveProject, removeProject } = usePanel();
   const [form, setForm] = useState<ProjectFormState>(() => createForm(project, config.defaults));
   const [activeTab, setActiveTab] = useState('basic');
-  const [remoteRootTouched, setRemoteRootTouched] = useState(Boolean(project?.remote_root));
+  // 只有「真的自定义过」部署目录才算 touched；默认值/老配置的 <home>/deploy 都交给后端推导
+  const [remoteRootTouched, setRemoteRootTouched] = useState(
+    Boolean(project?.deploy_mode === 'tomcat'
+      ? !isDefaultDeployRoot(tomcatHomeFromProject(project), project?.remote_root || '')
+      : project?.remote_root),
+  );
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
@@ -269,7 +287,11 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
   useEffect(() => {
     if (!open) return;
     setForm(createForm(project, config.defaults));
-    setRemoteRootTouched(Boolean(project?.remote_root));
+    setRemoteRootTouched(
+      Boolean(project?.deploy_mode === 'tomcat'
+        ? !isDefaultDeployRoot(tomcatHomeFromProject(project), project?.remote_root || '')
+        : project?.remote_root),
+    );
     setLogSourcesTouched(Boolean(project));
     setActiveTab('basic');
     setError('');
@@ -386,7 +408,7 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
     ? `${normalizeTomcatHome(form.tomcat_home)}/webapps`
     : '';
   const derivedDeployRoot = isTomcat && normalizeTomcatHome(form.tomcat_home)
-    ? `${normalizeTomcatHome(form.tomcat_home)}/deploy`
+    ? normalizeTomcatHome(form.tomcat_home)
     : '';
   const defaultRemoteRoot = `${(config.defaults.remote_base || '/opt/apps').replace(/\/+$/, '')}/${form.id || 'project'}`;
   const busy = saving || deleting;
@@ -618,6 +640,7 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
                             <div className="grid gap-1.5 font-mono text-muted-foreground">
                               <p className="break-all">webapps：{derivedWebapps}</p>
                               <p className="break-all">部署目录：{derivedDeployRoot}</p>
+                              <p className="break-all">产物 / 备份 / 脚本：{derivedDeployRoot}/app、bak、bin、temp</p>
                             </div>
                           </div>
                         ) : null}
@@ -663,7 +686,13 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
                         className="font-mono"
                       />
                     </Field>
-                    <Field id="project-remote-root" label="远端部署目录" hint={`留空默认 ${defaultRemoteRoot}。`}>
+                    <Field
+                      id="project-remote-root"
+                      label="远端部署目录"
+                      hint={isTomcat
+                        ? `留空 = Tomcat 根目录本身（app/ bak/ bin/ temp/ 直接在根目录下）。默认 ${defaultRemoteRoot}`
+                        : `留空默认 ${defaultRemoteRoot}。`}
+                    >
                       <Input
                         id="project-remote-root"
                         name="remote_root"
@@ -672,7 +701,7 @@ export function ProjectDialog({ project, open, onOpenChange }: ProjectDialogProp
                           setRemoteRootTouched(true);
                           updateField('remote_root', event.target.value);
                         }}
-                        placeholder={defaultRemoteRoot}
+                        placeholder={isTomcat ? normalizeTomcatHome(form.tomcat_home) || defaultRemoteRoot : defaultRemoteRoot}
                         autoCapitalize="none"
                         autoCorrect="off"
                         spellCheck={false}

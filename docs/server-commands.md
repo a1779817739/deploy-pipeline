@@ -286,6 +286,10 @@ cat > {root}/bin/tc-restart.sh       # 每次部署刷新
 chmod 755 {root}/bin/tc-restart.sh
 ```
 
+> Tomcat 模式下 `{root}` 就是 `tomcat_home` 本身：`app/ bak/ bin/ temp/` 都直接落在 Tomcat
+> 根目录下，和 `conf/ logs/ webapps/ work/` 并列，**不再用 `<home>/deploy` 这一层**。
+> `{home}` 是 Tomcat 根目录，`remote_root` 未手工填写时 `{root} = {home}`。
+
 ### 4.3 核心部署脚本 `REMOTE_DEPLOY`
 
 ```bash
@@ -355,7 +359,7 @@ timeout 180 sh -c "<START_CMD>" 2>&1 | tee {root}/temp/restart.<ts>.log
 
 | 项目 | 服务器 | 部署目录 | 实际执行的命令 |
 | --- | --- | --- | --- |
-| `video3g`（视控WEB，Tomcat） | 10.0.2.11 | `/root/soft/apache-tomcat-9.0.86-end/deploy` | `sh /root/soft/apache-tomcat-9.0.86-end/deploy/bin/tc-restart.sh` |
+| `video3g`（视控WEB，Tomcat） | 10.0.2.11 | `/root/soft/apache-tomcat-9.0.86-end`（Tomcat 根目录本身，不再套 `deploy/`） | `sh /root/soft/apache-tomcat-9.0.86-end/bin/tc-restart.sh` |
 | `statistics-server` | 10.0.2.12 | `/root/soft/statistic-server` | `cd /root/soft/statistic-server && ./program.sh stop && sleep 8 && cp -f app/*.jar . && ./program.sh start` |
 | `statistical-analysis-executor`（xxl-job） | 10.0.2.13 | `/root/soft/xxljob` | 同上（`/root/soft/xxljob/program.sh`） |
 | `bysk-server`（博云视控-新版） | 10.0.2.12 | `/root/soft/bysk/aggregation-service` | `cd /root/soft/bysk/aggregation-service/app && ./execute.sh start`（停止：`./execute.sh stop`） |

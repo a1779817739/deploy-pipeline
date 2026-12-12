@@ -808,6 +808,8 @@ def normalize_project(p):
 
     # Tomcat 模式：只填一个「Tomcat 目录」就够，其余路径自动推导。
     # 这样面板里不用分别填 webapps / 远端部署目录。
+    # 部署目录默认就是 Tomcat 根目录本身（app/、bak/、bin/、temp/ 直接落在
+    # <tomcat_home> 下），不再多套一层 deploy/。
     if p.get("deploy_mode") == "tomcat":
         home = (p.get("tomcat_home") or "").replace("\\", "/").rstrip("/")
         wa = (p.get("tomcat_webapps") or "").replace("\\", "/").rstrip("/")
@@ -816,11 +818,11 @@ def normalize_project(p):
             if not wa:
                 p["tomcat_webapps"] = home + "/webapps"
             if not p.get("remote_root"):
-                p["remote_root"] = home + "/deploy"
+                p["remote_root"] = home
         elif wa.endswith("/webapps"):
             p["tomcat_home"] = wa[: -len("/webapps")]
             if not p.get("remote_root"):
-                p["remote_root"] = p["tomcat_home"] + "/deploy"
+                p["remote_root"] = p["tomcat_home"]
         # 部署文件名留空时默认 ROOT.war（Tomcat 独占、走根路径，最常见）
         if not (p.get("deploy_as") or "").strip():
             p["deploy_as"] = "ROOT.war"
@@ -925,6 +927,14 @@ def validate_project(p):
         webapps = (p.get("tomcat_webapps") or "").strip()
         if webapps and not webapps.startswith("/"):
             raise ValueError("tomcat_webapps 必须是绝对路径：%r" % webapps)
+
+    # 远端部署目录：日志源的 {root} 靠它展开，为空或相对路径会让日志源被静默丢弃，
+    # 与其悄悄跳过，不如保存时就报错。
+    root = str(p.get("remote_root") or "").strip()
+    if not root.startswith("/"):
+        raise ValueError("remote_root（远端部署目录）必须是绝对路径：%r" % root)
+    if ".." in root.split("/"):
+        raise ValueError("remote_root 不能包含 ..：%r" % root)
 
     method = p.get("health_method") or "http"
     if method not in HEALTH_METHODS:

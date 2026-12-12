@@ -80,12 +80,20 @@ Tomcat 启动时会把 `webapps/<应用>.war` 解包到 `webapps/<应用>/`，�
 
 | 你填的字段 | 面板自动得出 |
 |---|---|
-| `tomcat_home` | `tomcat_webapps = <home>/webapps`；`remote_root = <home>/deploy`；启动命令固定为 `sh {root}/bin/tc-restart.sh`；工作目录 = `<home>` |
+| `tomcat_home` | `tomcat_webapps = <home>/webapps`；`remote_root = <home>`（**就是 Tomcat 根目录本身，不再套一层 `deploy/`**）；启动命令固定为 `sh {root}/bin/tc-restart.sh`；工作目录 = `<home>` |
 | `artifact: target` | 自动挑 `target/` 里**最新的 .war**（忽略 `-sources` / `-javadoc`） |
 | `deploy_as` 留空 | 默认 `ROOT.war`（Tomcat 独占时走根路径） |
 
+部署后 Tomcat 根目录长这样：`<home>/app/`（当前产物）、`<home>/bak/app|war/`（备份）、
+`<home>/bin/tc-restart.sh`（重启脚本）、`<home>/temp/`（上传包与重启用临时文件），
+和 Tomcat 自己的 `conf/ logs/ webapps/ work/` 并列。
+
+> 老版本面板把部署目录默认成 `<home>/deploy`。现在这个默认值已经去掉；老项目在面板里
+> 打开保存一次就会变回 `<home>`。服务器上旧的 `<home>/deploy/{app,bak,bin}` 需要手工搬到
+> `<home>/` 下（建议先备份），否则上一次的 `bak/` 备份不会出现在新的部署目录里。
+
 > 也可以不填 `tomcat_home`，直接填 `tomcat_webapps`（如 `/opt/tomcat/webapps`）；
-> 面板会从 `webapps` 的上一级反推 `tomcat_home`。
+> 面板会从 `webapps` 的上一级反推 `tomcat_home`，部署目录同样是反推出来的 Tomcat 根目录。
 
 ### 3.3 产物路径三种写法
 

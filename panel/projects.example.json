@@ -100,7 +100,7 @@
       "artifact": "target",
       "tomcat_home": "/root/soft/apache-tomcat-9.0.86-end",
       "deploy_as": "ROOT.war",
-      "remote_root": "/root/soft/apache-tomcat-9.0.86-end/deploy",
+      "remote_root": "/root/soft/apache-tomcat-9.0.86-end",
       "hosts": [
         "10.0.2.12"
       ],

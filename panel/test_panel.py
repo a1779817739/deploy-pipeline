@@ -863,8 +863,29 @@ class TestTomcatPathDerive(Base):
             "tomcat_home": "/opt/tomcat9",
         })
         self.assertEqual(p["tomcat_webapps"], "/opt/tomcat9/webapps")
-        self.assertEqual(p["remote_root"], "/opt/tomcat9/deploy")
+        # 部署目录就是 Tomcat 根目录本身，不多套一层 deploy/
+        self.assertEqual(p["remote_root"], "/opt/tomcat9")
         self.assertEqual(p["deploy_as"], "ROOT.war")
+
+    def test_remote_root_has_no_deploy_layer(self):
+        """app/ bak/ bin/ temp/ 直接落在 Tomcat 根目录下，而不是 <home>/deploy 里。"""
+        p = panel.normalize_project({
+            "id": "demo", "hosts": ["h"], "deploy_mode": "tomcat",
+            "tomcat_home": "/root/soft/apache-tomcat-9.0.86-end/",
+        })
+        self.assertEqual(panel.effective_exec_start(p),
+                         "sh {root}/bin/tc-restart.sh")
+        self.assertEqual(p["remote_root"] + "/bin/tc-restart.sh",
+                         "/root/soft/apache-tomcat-9.0.86-end/bin/tc-restart.sh")
+        self.assertEqual(p["remote_root"] + "/app",
+                         "/root/soft/apache-tomcat-9.0.86-end/app")
+
+    def test_empty_remote_root_falls_back_to_home(self):
+        p = panel.normalize_project({
+            "id": "demo", "hosts": ["h"], "deploy_mode": "tomcat",
+            "tomcat_home": "/opt/tomcat9", "remote_root": "",
+        })
+        self.assertEqual(p["remote_root"], "/opt/tomcat9")
 
     def test_webapps_only(self):
         p = panel.normalize_project({
@@ -872,19 +893,28 @@ class TestTomcatPathDerive(Base):
             "tomcat_webapps": "/opt/tomcat9/webapps",
         })
         self.assertEqual(p["tomcat_home"], "/opt/tomcat9")
-        self.assertEqual(p["remote_root"], "/opt/tomcat9/deploy")
+        self.assertEqual(p["remote_root"], "/opt/tomcat9")
 
     def test_explicit_values_win(self):
         p = panel.normalize_project({
             "id": "demo", "hosts": ["h"], "deploy_mode": "tomcat",
             "tomcat_home": "/opt/tomcat9",
             "tomcat_webapps": "/data/webapps",
-            "remote_root": "/data/deploy",
+            "remote_root": "/data/apps",
             "deploy_as": "svc.war",
         })
         self.assertEqual(p["tomcat_webapps"], "/data/webapps")
-        self.assertEqual(p["remote_root"], "/data/deploy")
+        self.assertEqual(p["remote_root"], "/data/apps")
         self.assertEqual(p["deploy_as"], "svc.war")
+
+    def test_relative_remote_root_rejected(self):
+        """相对路径会让日志源的 {root} 展开失败，保存时就该报错。"""
+        p = panel.normalize_project({
+            "id": "demo", "hosts": ["h"], "deploy_mode": "tomcat",
+            "tomcat_home": "/opt/tomcat9", "remote_root": "deploy",
+        })
+        with self.assertRaises(ValueError):
+            panel.validate_project(p)
 
     def test_service_mode_unaffected(self):
         p = panel.normalize_project({
