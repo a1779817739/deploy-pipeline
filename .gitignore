@@ -24,6 +24,9 @@ pipeline.env
 deploy.conf
 secrets*.json
 credentials*.json
+# 本地配置备份（内容同 projects.json，同样含服务器地址/密钥路径）
+*.bak
+*.bak-*
 
 # ========== 运行数据与产物 ==========
 data/
