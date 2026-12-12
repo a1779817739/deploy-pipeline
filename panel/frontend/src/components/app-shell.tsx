@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui';
+import { UpdateWatcher } from '@/components/update-watcher';
 import { useTheme } from '@/components/theme-provider';
 import { usePanel } from '@/components/panel-provider';
 import { useAppUI } from '@/components/app-ui';
@@ -134,6 +135,7 @@ export function AppShell() {
 
   return (
     <div className="min-h-screen bg-background text-foreground">
+      <UpdateWatcher />
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-[232px] border-r border-border bg-sidebar lg:block">
         <SidebarContent />
       </aside>
